@@ -207,7 +207,8 @@ The engine picks the execution strategy automatically:
     patterns with assertions or extended features stay on their per-pattern
     engines.
   - Replacement: `Regex.replaceAll`, `Regex.replacen` (limited matches),
-    `Regex.expandMatch` (expand a template for one match), and
+    `Regex.expandMatch` (expand a template for one match),
+    `Regex.expandMatchInto` (expand into bounded caller storage), and
     `ReplaceWorkspace`. Dynamic
     replacement via `Regex.replaceAllWithFn` /
     `ReplaceWorkspace.replaceAllWithFn` passes each match and its capture
@@ -495,3 +496,9 @@ recorded in `src/regex/unicode/source.json`.
 ## License
 
 MIT. See `LICENSE`.
+
+WASI callers can use `std.heap.wasm_allocator` with the complete regex engine.
+Native process allocator caches retain their existing behavior; WASI uses
+caller-owned workspaces and single-threaded program identities. Bounded capture
+expansion is used by Rail to prepare undoable document replacements without
+unbounded intermediate strings.

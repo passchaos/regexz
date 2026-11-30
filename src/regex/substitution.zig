@@ -394,6 +394,15 @@ pub const BufferWriter = struct {
     }
 };
 
+/// Expand into caller storage without allocating an unbounded intermediate.
+/// Capacity failures may change the output prefix, but never the input.
+pub fn expandMatchInto(program: Program, input: []const u8, slots: []const usize, substitution: []const u8, full_case: bool, output: []u8) Error!usize {
+    try validateSubstitutionFor(program, substitution);
+    var writer = BufferWriter{ .output = output };
+    try appendSubstitution(&writer, input, substitution, slots, program, full_case);
+    return writer.len;
+}
+
 /// One precomputed substitution piece. Literal slices borrow the caller's
 /// substitution string; group references resolve against the match slots.
 pub const Segment = union(enum) {

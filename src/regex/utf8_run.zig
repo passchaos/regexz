@@ -8,6 +8,7 @@
 //! class table costs tens of microseconds, and streaming scanners are created
 //! per stream.
 const std = @import("std");
+const platform = @import("../platform.zig");
 const model = @import("model.zig");
 const utf8_set = @import("utf8_set.zig");
 
@@ -31,8 +32,7 @@ var cache_bytes: usize = 0;
 /// Only process-lifetime allocators share tables: the cache owns them until
 /// the process exits, which would look like a leak to tracking allocators.
 fn cacheable(allocator: std.mem.Allocator) bool {
-    return allocator.vtable == std.heap.page_allocator.vtable or
-        allocator.vtable == std.heap.smp_allocator.vtable;
+    return platform.allocatorPoolsSupported(allocator);
 }
 
 fn rangesHash(ranges: []const model.Range) u64 {
@@ -54,7 +54,7 @@ fn sameRanges(a: []const model.Range, b: []const model.Range) bool {
 }
 
 fn cacheLock() void {
-    while (!cache_mutex.tryLock()) std.Thread.yield() catch {};
+    while (!cache_mutex.tryLock()) platform.yieldThread();
 }
 
 fn cacheUnlock() void {

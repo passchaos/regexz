@@ -6,6 +6,7 @@
 //! the Thompson NFA/DFA/Pike paths. Extended programs are marked
 //! `Program.extended` and run on the bounded backtracking VM.
 const std = @import("std");
+const platform = @import("platform.zig");
 pub const model = @import("regex/model.zig");
 const parse_mod = @import("regex/parse.zig");
 const compile_mod = @import("regex/compile.zig");
@@ -291,10 +292,8 @@ pub fn diagnose(gpa: std.mem.Allocator, pattern: []const u8, limits: Limits) ?Di
     return null;
 }
 
-var next_program_id: std.atomic.Value(u64) = .init(1);
-
 fn nextProgramId() u64 {
-    return next_program_id.fetchAdd(1, .monotonic);
+    return platform.nextProgramId();
 }
 
 /// Single process-wide pooled workspace for `Regex.findAll` when the caller
@@ -305,7 +304,7 @@ var pooled_mutex: std.atomic.Mutex = .unlocked;
 var pooled_workspace: ?PooledWorkspace = null;
 
 fn poolLock() void {
-    while (!pooled_mutex.tryLock()) std.Thread.yield() catch {};
+    while (!pooled_mutex.tryLock()) platform.yieldThread();
 }
 
 fn poolUnlock() void {
@@ -313,7 +312,7 @@ fn poolUnlock() void {
 }
 
 fn poolable(gpa: std.mem.Allocator) bool {
-    return gpa.vtable == std.heap.page_allocator.vtable or gpa.vtable == std.heap.smp_allocator.vtable;
+    return platform.allocatorPoolsSupported(gpa);
 }
 
 fn sameAllocator(a: std.mem.Allocator, b: std.mem.Allocator) bool {
@@ -394,7 +393,7 @@ var block_pool: [max_pooled_blocks]?CompileBlock = .{null} ** max_pooled_blocks;
 var pooled_block_bytes: usize = 0;
 
 fn blockLock() void {
-    while (!block_mutex.tryLock()) std.Thread.yield() catch {};
+    while (!block_mutex.tryLock()) platform.yieldThread();
 }
 
 fn blockUnlock() void {
@@ -402,7 +401,7 @@ fn blockUnlock() void {
 }
 
 fn blockPoolable(gpa: std.mem.Allocator) bool {
-    return gpa.vtable == std.heap.page_allocator.vtable or gpa.vtable == std.heap.smp_allocator.vtable;
+    return platform.allocatorPoolsSupported(gpa);
 }
 
 fn takeCompileBlock(gpa: std.mem.Allocator, size: usize) ?[]u8 {
@@ -459,7 +458,7 @@ pub const Regex = struct {
     replace_workspace: ?*ReplaceWorkspace = null,
     mutex: std.atomic.Mutex = .unlocked,
     fn lock(self: *Regex) void {
-        while (!self.mutex.tryLock()) std.Thread.yield() catch {};
+        while (!self.mutex.tryLock()) platform.yieldThread();
     }
     fn unlock(self: *Regex) void {
         self.mutex.unlock();
@@ -699,6 +698,10 @@ pub const Regex = struct {
     pub fn expandMatch(self: *const Regex, gpa: std.mem.Allocator, input: []const u8, match: Match, substitution: []const u8) Error![]u8 {
         return substitution_mod.expandMatch(gpa, self.program, input, match.slots, substitution, self.limits.full_case_mapping);
     }
+    /// Bound capture expansion by caller-owned storage, for editor transactions.
+    pub fn expandMatchInto(self: *const Regex, input: []const u8, match: Match, substitution: []const u8, output: []u8) Error!usize {
+        return substitution_mod.expandMatchInto(self.program, input, match.slots, substitution, self.limits.full_case_mapping, output);
+    }
     pub fn replaceAll(self: *const Regex, gpa: std.mem.Allocator, input: []const u8, substitution: []const u8) Error![]u8 {
         const pool_id: u64 = if (poolable(gpa)) self.program_id else 0;
         if (takePooledWorkspace(pool_id, gpa)) |workspace| {
@@ -783,4 +786,31 @@ test {
     _ = @import("regex/replace.zig");
     _ = @import("regex/stream_tests.zig");
     _ = @import("regex/serialize_tests.zig");
+}
+
+test "bounded editor substitution expands Unicode captures without intermediate allocations" {
+    const a = std.testing.allocator;
+    var re = try Regex.init(a, "(?<name>é.)", .{});
+    defer re.deinit();
+    var captures = try Captures.init(a, re.program);
+    defer captures.deinit(a);
+    const input = "éx";
+    const match = (try re.find(a, input, &captures)).?;
+    var out: [8]u8 = undefined;
+    const len = try re.expandMatchInto(input, match, "\\U${name}\\E", &out);
+    try std.testing.expectEqualStrings("ÉX", out[0..len]);
+    try std.testing.expectError(error.RegexLimitExceeded, re.expandMatchInto(input, match, "${name}${name}", out[0..4]));
+    try std.testing.expectError(error.InvalidRegex, re.expandMatchInto(input, match, "${missing}", &out));
+    try std.testing.expectEqualStrings("éx", input);
+}
+test "bounded editor substitution stops repeated full input expansion at caller capacity" {
+    const a = std.testing.allocator;
+    var re = try Regex.init(a, "x", .{});
+    defer re.deinit();
+    var captures = try Captures.init(a, re.program);
+    defer captures.deinit(a);
+    const input = "prefixx";
+    const match = (try re.find(a, input, &captures)).?;
+    var out: [10]u8 = undefined;
+    try std.testing.expectError(error.RegexLimitExceeded, re.expandMatchInto(input, match, "$_$_$_", &out));
 }
