@@ -31,6 +31,7 @@ const nibble_filter = @import("nibble_filter.zig");
 const shapes = @import("shapes.zig");
 const zero_width = @import("zero_width.zig");
 const fast_branch_mod = @import("fast_branch.zig");
+const fast_branch_search = @import("fast_branch_search.zig");
 const capture_run_mod = @import("capture_run.zig");
 const capture_replay = @import("capture_replay.zig");
 const subst = @import("substitution.zig");
@@ -3879,124 +3880,10 @@ pub const Workspace = struct {
     }
 
     fn findFastBranch(self: *Workspace, branch: *FastBranch, input: []const u8, search_start: usize) ?Match {
-        if (search_start >= input.len) return null;
-        if (branch.prior.first.allowsByte(input[search_start])) return null;
-        // Greedy optional prefix first: one prefix rune followed by a run.
-        if (branch.prefix) |*prefix| {
-            if (prefix.runeAt(self.allocator, input, search_start)) |prefix_len| {
-                const next = search_start + prefix_len;
-                // A non-ASCII rune is validated by `runEnd` itself, which
-                // saves re-walking it; ASCII keeps the cheaper table gate so
-                // failed prefix attempts do not enter the run scan.
-                if (next < input.len and
-                    (input[next] >= 0x80 or branch.run.runeAt(self.allocator, input, next) != null))
-                {
-                    const end = if (branch.cjk)
-                        branch.run.runEndCjk(self.allocator, input, next)
-                    else
-                        branch.run.runEndAsciiFirst(self.allocator, input, next);
-                    if (end > next) {
-                        self.slots[0] = search_start;
-                        self.slots[1] = end;
-                        return .{ .start = search_start, .end = end, .slots = self.slots };
-                    }
-                }
-            }
-        }
-        if (input[search_start] >= 0x80 or branch.run.runeAt(self.allocator, input, search_start) != null) {
-            const end = if (branch.cjk)
-                branch.run.runEndCjk(self.allocator, input, search_start)
-            else
-                branch.run.runEndAsciiFirst(self.allocator, input, search_start);
-            if (end > search_start) {
-                self.slots[0] = search_start;
-                self.slots[1] = end;
-                return .{ .start = search_start, .end = end, .slots = self.slots };
-            }
-        }
-        // The dominant branch failed and every earlier branch is ruled out;
-        // try the following branches that have a direct scan.
-        if (branch.later) |later_list| {
-            if (!branch.later_first[input[search_start]]) return null;
-            for (later_list) |*later| {
-                switch (later.kind) {
-                    .single => {
-                        // The direct scans use the ASCII tables; non-ASCII
-                        // tokens stay on the DFA, which is faster for them.
-                        if (input[search_start] >= 0x80) continue;
-                        const len = later.run.runeAt(self.allocator, input, search_start) orelse continue;
-                        const end = search_start + len;
-                        self.slots[0] = search_start;
-                        self.slots[1] = end;
-                        return .{ .start = search_start, .end = end, .slots = self.slots };
-                    },
-                    .run => {
-                        if (input[search_start] >= 0x80) continue;
-                        if (later.run.runeAt(self.allocator, input, search_start) == null) continue;
-                        const end = later.run.runEnd(self.allocator, input, search_start);
-                        self.slots[0] = search_start;
-                        self.slots[1] = end;
-                        return .{ .start = search_start, .end = end, .slots = self.slots };
-                    },
-                    .prefix_run_tail => {
-                        var pos = search_start;
-                        if (later.prefix) |*prefix| {
-                            if (prefix.runeAt(self.allocator, input, pos)) |len| pos += len;
-                        }
-                        if (pos >= input.len or input[pos] >= 0x80) continue;
-                        if (later.run.runeAt(self.allocator, input, pos) == null) continue;
-                        var end = later.run.runEnd(self.allocator, input, pos);
-                        if (later.tail) |*tail| end = tail.runEnd(self.allocator, input, end);
-                        self.slots[0] = search_start;
-                        self.slots[1] = end;
-                        return .{ .start = search_start, .end = end, .slots = self.slots };
-                    },
-                    .whitespace => {
-                        // Try the collapsed whitespace branches in source
-                        // order: `\s*[\r\n]+` through the last newline,
-                        // `\s+(?!\S)` with one space of backtracking, then
-                        // the bare `\s+`. A branch that cannot match falls
-                        // through to the next one, and the plan ends in the
-                        // general engine when none can.
-                        const end = later.run.runEnd(self.allocator, input, search_start);
-                        if (end == search_start) continue;
-                        var match_end: usize = 0;
-                        var matched = false;
-                        if (later.newline_branch) {
-                            var last_newline: ?usize = null;
-                            var scan = search_start;
-                            while (scan < end) : (scan += 1) {
-                                if (input[scan] == '\n' or input[scan] == '\r') last_newline = scan;
-                            }
-                            if (last_newline) |at| {
-                                match_end = at + 1;
-                                matched = true;
-                            }
-                        }
-                        if (!matched and later.lookahead_branch) {
-                            // At the text end the lookahead succeeds; before
-                            // text it needs a spare space to backtrack over.
-                            if (end == input.len) {
-                                match_end = end;
-                                matched = true;
-                            } else if (end - search_start >= 2) {
-                                match_end = end - 1;
-                                matched = true;
-                            }
-                        }
-                        if (!matched and later.bare_branch) {
-                            match_end = end;
-                            matched = true;
-                        }
-                        if (!matched) continue;
-                        self.slots[0] = search_start;
-                        self.slots[1] = match_end;
-                        return .{ .start = search_start, .end = match_end, .slots = self.slots };
-                    },
-                }
-            }
-        }
-        return null;
+        const span = fast_branch_search.find(self.allocator, branch, input, search_start) orelse return null;
+        self.slots[0] = span.start;
+        self.slots[1] = span.end;
+        return .{ .start = span.start, .end = span.end, .slots = self.slots };
     }
 
     fn findSetRunUtf8(self: *Workspace, utf8: *deferred_utf8.CompactRun, input: []const u8, search_start: usize) ?Match {
