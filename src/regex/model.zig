@@ -25,6 +25,11 @@ pub const Callout = struct {
     function: *const fn (context: ?*anyopaque, callout: CalloutSpec, position: usize) CalloutAction,
 };
 pub const Limits = struct {
+    pub const Syntax = enum { pcre, rust };
+    /// Quantifier acceptance rules. `pcre` keeps the PCRE2/RE2 bounds that
+    /// the default engine documents; `rust` follows regex-syntax's decimal
+    /// `u32` quantifiers and lets the caller choose finite resource limits.
+    syntax: Syntax = .pcre,
     max_pattern_bytes: usize = 4096,
     max_nodes: usize = 8192,
     max_instructions: usize = 8192,

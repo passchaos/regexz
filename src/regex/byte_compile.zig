@@ -341,6 +341,24 @@ pub fn lower(gpa: std.mem.Allocator, program: Program, limits: model.Limits) mod
     return lowerWithStats(gpa, program, limits, &stats);
 }
 
+pub const Estimate = struct { instructions: usize, bytes: usize };
+
+/// Estimate the final byte-expanded program cost without emitting it. This
+/// lets a Rust-syntax caller apply an expansion policy to ordinary rune
+/// programs, whose compact instructions would otherwise accept repetitions
+/// that ripgrep rejects under its byte-expanded NFA budget. Returns null when
+/// the program uses an opcode the byte lowering cannot model.
+pub fn estimate(gpa: std.mem.Allocator, program: Program, limits: model.Limits) model.Error!?Estimate {
+    var stats = Stats{};
+    var builder = Builder{ .gpa = gpa, .limits = limits, .stats = &stats, .scratch = .init(gpa) };
+    defer builder.deinit();
+    const cost = builder.preflight(program) catch |err| switch (err) {
+        error.UnsupportedRegexFeature => return null,
+        else => return err,
+    };
+    return .{ .instructions = cost.instructions, .bytes = try cost.bytes() };
+}
+
 /// Same compiler with deterministic preflight, construction and byte counts.
 pub fn lowerWithStats(gpa: std.mem.Allocator, program: Program, limits: model.Limits, stats: *Stats) model.Error!Program {
     stats.* = .{};

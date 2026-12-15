@@ -1458,14 +1458,21 @@ pub const Parser = struct {
             },
         };
     }
-    fn number(self: *Parser) ?usize {
+    fn number(self: *Parser) m.Error!?usize {
         const start = self.cursor;
         while (self.peek()) |byte| {
             if (!std.ascii.isDigit(byte)) break;
             self.cursor += 1;
         }
         if (start == self.cursor) return null;
-        return std.fmt.parseInt(usize, self.pattern[start..self.cursor], 10) catch std.math.maxInt(usize);
+        const digits = self.pattern[start..self.cursor];
+        if (self.limits.syntax == .rust) {
+            // regex-syntax parses a counted repetition into u32; a decimal
+            // that does not fit is a syntax error, not a resource limit.
+            const value = std.fmt.parseInt(u32, digits, 10) catch return error.InvalidRegex;
+            return value;
+        }
+        return std.fmt.parseInt(usize, digits, 10) catch std.math.maxInt(usize);
     }
     /// PCRE2 ignores space and horizontal tab just inside quantifier braces
     /// and around the comma (`a{ 2, 3 }`).
@@ -1481,7 +1488,7 @@ pub const Parser = struct {
         self.skipHspace();
         var minimum: usize = 0;
         var saw_minimum = false;
-        if (self.number()) |value| {
+        if (try self.number()) |value| {
             minimum = value;
             saw_minimum = true;
         }
@@ -1491,7 +1498,7 @@ pub const Parser = struct {
         if (self.take(',')) {
             saw_comma = true;
             self.skipHspace();
-            maximum = self.number();
+            maximum = try self.number();
             self.skipHspace();
         }
         if (!self.take('}')) {
@@ -1505,8 +1512,10 @@ pub const Parser = struct {
         }
         if (!saw_minimum and maximum == null) return error.InvalidRegex;
         if (maximum != null and maximum.? < minimum) return error.InvalidRegex;
-        // PCRE2's absolute quantifier bound.
-        if (minimum > 65535 or (maximum != null and maximum.? > 65535)) return error.InvalidRegex;
+        // PCRE2's absolute quantifier bound. Rust's parser instead accepts
+        // any u32 count and leaves the expansion to explicit resource limits.
+        if (self.limits.syntax == .pcre and
+            (minimum > 65535 or (maximum != null and maximum.? > 65535))) return error.InvalidRegex;
         if (minimum > self.limits.max_repeat or (maximum != null and maximum.? > self.limits.max_repeat)) return error.RegexLimitExceeded;
         return .{ .minimum = minimum, .maximum = maximum };
     }

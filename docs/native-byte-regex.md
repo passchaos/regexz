@@ -81,6 +81,13 @@ DFA initializers also decline this mode so they cannot interpret already
 expanded UTF-8 bytes as Unicode scalars a second time. A consuming library can
 stream records into the native matcher, as zgrep does with its reader pipeline.
 
+`Limits.syntax = .rust` additionally selects regex-syntax-compatible counted
+repetitions (u32 decimals) and lets an adapter choose finite source, node,
+instruction and byte-expansion limits. Ordinary programs containing Unicode
+consumers are checked against an estimated byte expansion so compact rune IR
+does not accept repetitions that a byte-expanded NFA budget would reject.
+The default `.pcre` mode and its bounds are unchanged.
+
 Serialization writes v6 for native programs and v5 for ordinary programs.
 The reader accepts v4, v5 and v6. Native v6 stores byte consumers and typed
 assertions, validates their mode, and recomputes the first-byte filter from the

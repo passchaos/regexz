@@ -10,6 +10,7 @@ const platform = @import("platform.zig");
 pub const model = @import("regex/model.zig");
 const parse_mod = @import("regex/parse.zig");
 const compile_mod = @import("regex/compile.zig");
+const byte_compile = @import("regex/byte_compile.zig");
 const prefilter = @import("regex/prefilter.zig");
 const backtrack = @import("regex/backtrack.zig");
 pub const Error = model.Error;
@@ -514,6 +515,10 @@ pub const Regex = struct {
             if (err == error.OutOfMemory) return initArena(gpa, pattern, limits);
             return err;
         };
+        enforceRustBudget(gpa, program, limits) catch |err| {
+            returnCompileBlock(gpa, block);
+            return err;
+        };
         return .{
             .arena = std.heap.ArenaAllocator.init(gpa),
             .block = block,
@@ -529,7 +534,37 @@ pub const Regex = struct {
         errdefer arena.deinit();
         const parsed = try parse_mod.parse(arena.allocator(), pattern, limits);
         const program = try compile_mod.compile(arena.allocator(), parsed, limits);
+        try enforceRustBudget(gpa, program, limits);
         return .{ .arena = arena, .allocator = gpa, .program = program, .program_id = nextProgramId(), .limits = limits };
+    }
+
+    /// Rust-syntax callers can mirror ripgrep's NFA-size acceptance for
+    /// ordinary rune programs. The estimate is computed with resource checks
+    /// relaxed and then compared against the caller's expanded instruction
+    /// ceiling; the native byte cap stays a separate native-IR limit. Native
+    /// programs were already charged during byte lowering, and the default
+    /// PCRE surface is unchanged.
+    fn enforceRustBudget(gpa: std.mem.Allocator, program: Program, limits: Limits) Error!void {
+        if (limits.syntax != .rust or program.linear_bytes) return;
+        if (limits.max_native_program_bytes == null) return;
+        // Only Unicode consumers expand into multiple byte instructions. Pure
+        // ASCII programs keep their compact IR and skip the estimate cost.
+        if (!mayExpandBytes(program)) return;
+        var relaxed = limits;
+        relaxed.max_native_program_bytes = null;
+        relaxed.max_instructions = std.math.maxInt(usize);
+        const estimated = (try byte_compile.estimate(gpa, program, relaxed)) orelse return;
+        if (estimated.instructions > limits.max_instructions) return error.RegexLimitExceeded;
+    }
+
+    fn mayExpandBytes(program: Program) bool {
+        for (program.instructions) |instruction| switch (instruction) {
+            .consume => |consume| if (!consume.byte_mode and !consume.set.ascii_only) return true,
+            .star => |star| if (!star.set.ascii_only) return true,
+            .literal_rune => |literal| if (literal.value >= 128) return true,
+            else => {},
+        };
+        return false;
     }
 
     pub fn deinit(self: *Regex) void {

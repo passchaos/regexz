@@ -1453,3 +1453,38 @@ test "normalized native repeats count complete four MiB inputs with bounded clos
     try std.testing.expectError(error.RegexLimitExceeded, regex.Regex.init(gpa, "(?:(?:[xyz]+)*)*", .{ .max_nodes = 2 }));
     try std.testing.expectError(error.RegexLimitExceeded, regex.Regex.initBridged(gpa, .{ .source = "(?:(?:[xyz]+)*)*" }, .{ .max_native_program_bytes = 1 }));
 }
+
+test "rust syntax limits accept counted repetition and nesting boundaries" {
+    const rust: regex.Limits = .{
+        .syntax = .rust,
+        .max_pattern_bytes = 1 << 20,
+        .max_nodes = 1 << 20,
+        .max_instructions = 1 << 20,
+        .max_depth = 249,
+        .max_repeat = std.math.maxInt(u32),
+    };
+    // The default PCRE/RE2 surface keeps its documented rejection.
+    try std.testing.expectError(error.RegexLimitExceeded, regex.Regex.init(gpa, "a{1001}", .{}));
+    var small = try regex.Regex.init(gpa, "a{1001}", rust);
+    defer small.deinit();
+    const input = "a" ** 1001;
+    var captures = try regex.Captures.init(gpa, small.program);
+    defer captures.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1001), (try small.find(gpa, input, &captures)).?.end);
+    var big = try regex.Regex.init(gpa, "a{65536}", rust);
+    defer big.deinit();
+    const long = try gpa.alloc(u8, 65536);
+    defer gpa.free(long);
+    @memset(long, 'a');
+    try std.testing.expect(try big.matches(gpa, long));
+    // Above u32 is invalid syntax; a valid but oversized count is rejected
+    // from the measured per-copy cost before it can exhaust the arena.
+    try std.testing.expectError(error.InvalidRegex, regex.Regex.init(gpa, "a{4294967296}", rust));
+    try std.testing.expectError(error.RegexLimitExceeded, regex.Regex.init(gpa, "a{100000000}", rust));
+    const deep249 = "(?:" ** 249 ++ "a" ++ ")" ** 249;
+    const deep250 = "(?:" ** 250 ++ "a" ++ ")" ** 250;
+    var deep = try regex.Regex.init(gpa, deep249, rust);
+    defer deep.deinit();
+    try std.testing.expect(try deep.matches(gpa, "a"));
+    try std.testing.expectError(error.RegexLimitExceeded, regex.Regex.init(gpa, deep250, rust));
+}

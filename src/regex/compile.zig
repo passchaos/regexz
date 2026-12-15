@@ -461,22 +461,31 @@ const Builder = struct {
             // `x{min,}` over a single set: emit `min` mandatory copies and
             // one greedy star. The star backtracks by re-entering the loop
             // one rune earlier, so a run costs O(1) choice memory.
-            var next = try self.emit(.{ .star = .{ .set = repeat.child.set, .next = continuation } });
-            var remaining = repeat.minimum;
-            while (remaining != 0) : (remaining -= 1) next = try self.repeatChild(repeat.child, next);
-            return next;
+            const next = try self.emit(.{ .star = .{ .set = repeat.child.set, .next = continuation } });
+            return self.repeatCopies(repeat.child, next, repeat.minimum);
         }
         var next = continuation;
         if (repeat.maximum) |maximum| {
-            for (repeat.minimum..maximum) |_| {
+            // Compile the optional copies first, then the mandatory chain.
+            // The first copy measures the real per-iteration cost, so a
+            // nested large count is rejected after one copy instead of
+            // exhausting the instruction arena.
+            var optional = maximum - repeat.minimum;
+            var per_copy: usize = 0;
+            while (optional != 0) : (optional -= 1) {
+                if (per_copy != 0) {
+                    const need = std.math.mul(usize, per_copy + 1, optional) catch return error.RegexLimitExceeded;
+                    if (need > self.limits.max_instructions -| self.instructions.items.len) return error.RegexLimitExceeded;
+                }
+                const before = self.instructions.items.len;
                 const child = try self.repeatChild(repeat.child, next);
+                if (per_copy == 0) per_copy = @max(self.instructions.items.len - before, 1);
                 next = try self.emit(if (repeat.lazy)
                     .{ .split = .{ .left = next, .right = child } }
                 else
                     .{ .split = .{ .left = child, .right = next } });
             }
-            for (0..repeat.minimum) |_| next = try self.repeatChild(repeat.child, next);
-            return next;
+            return self.repeatCopies(repeat.child, next, repeat.minimum);
         }
         if (self.guard_nullable_loops and mayMatchEmpty(repeat.child)) {
             const slot = 2 * (@as(usize, self.capture_count) + 1) + self.extra_slots;
@@ -501,10 +510,7 @@ const Builder = struct {
             }
             // Mandatory copies may all be empty. Seed the guard only at the
             // final required iteration, whose body is reused by the loop.
-            next = entry;
-            var remaining = repeat.minimum - 1;
-            while (remaining != 0) : (remaining -= 1) next = try self.repeatChild(repeat.child, next);
-            return next;
+            return self.repeatCopies(repeat.child, entry, repeat.minimum - 1);
         }
         if (repeat.minimum == 0) {
             const split = try self.emit(.{ .split = .{ .left = 0, .right = 0 } });
@@ -524,8 +530,25 @@ const Builder = struct {
             .{ .left = continuation, .right = next }
         else
             .{ .left = next, .right = continuation };
-        var remaining = repeat.minimum - 1;
-        while (remaining != 0) : (remaining -= 1) next = try self.repeatChild(repeat.child, next);
+        return self.repeatCopies(repeat.child, next, repeat.minimum - 1);
+    }
+    /// Emit `copies` mandatory child copies, checking the measured cost of
+    /// the first copy against the remaining instruction budget before every
+    /// later copy. Without this, a nested large counted repeat would grow
+    /// the arena to the limit before reporting `RegexLimitExceeded`.
+    fn repeatCopies(self: *Builder, child: *const model.Node, start: usize, copies: usize) model.Error!usize {
+        var next = start;
+        var remaining = copies;
+        var per_copy: usize = 0;
+        while (remaining != 0) : (remaining -= 1) {
+            if (per_copy != 0) {
+                const need = std.math.mul(usize, per_copy, remaining) catch return error.RegexLimitExceeded;
+                if (need > self.limits.max_instructions -| self.instructions.items.len) return error.RegexLimitExceeded;
+            }
+            const before = self.instructions.items.len;
+            next = try self.repeatChild(child, next);
+            if (per_copy == 0) per_copy = @max(self.instructions.items.len - before, 1);
+        }
         return next;
     }
     fn node(self: *Builder, value: *const model.Node, continuation: usize) model.Error!usize {
@@ -887,8 +910,10 @@ const LiteralExpander = struct {
     allow_peers: bool = false,
     total_bytes: usize = 0,
 
-    fn single(self: *LiteralExpander, bytes: []const u8) model.Error![]const []const u8 {
-        if (self.total_bytes + bytes.len > max_total_bytes) return error.RegexLimitExceeded;
+    /// A literal-set fast path is optional: exceeding its small extraction
+    /// budget declines the optimization instead of rejecting a valid regex.
+    fn single(self: *LiteralExpander, bytes: []const u8) model.Error!?[]const []const u8 {
+        if (self.total_bytes + bytes.len > max_total_bytes) return null;
         self.total_bytes += bytes.len;
         const list = try self.allocator.alloc([]const u8, 1);
         list[0] = try self.allocator.dupe(u8, bytes);
@@ -935,7 +960,7 @@ const LiteralExpander = struct {
                 for (left) |prefix| {
                     for (right) |suffix| {
                         const bytes = try self.allocator.alloc(u8, prefix.len + suffix.len);
-                        if (self.total_bytes + bytes.len > max_total_bytes) return error.RegexLimitExceeded;
+                        if (self.total_bytes + bytes.len > max_total_bytes) break :blk null;
                         self.total_bytes += bytes.len;
                         @memcpy(bytes[0..prefix.len], prefix);
                         @memcpy(bytes[prefix.len..], suffix);
