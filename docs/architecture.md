@@ -63,6 +63,7 @@ anything it cannot prove.
 | File | Responsibility |
 | --- | --- |
 | `compile.zig` | Thompson construction. Emits instructions, first-byte summaries, required/start literals, dispatch tables, literal fast paths, and the extended flag. |
+| `width.zig` | Conservative final-instruction maximum byte widths for cached finite lookbehind windows; unknown and side-effect paths retain full scans. |
 | `serialize.zig` | Versioned `Program` serialization; rejects incompatible versions and out-of-range data. |
 
 ### Engines

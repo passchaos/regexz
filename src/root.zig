@@ -770,6 +770,8 @@ test {
     _ = @import("regex/deferred_search_tests.zig");
     _ = @import("regex/set_identity_tests.zig");
     _ = @import("regex/extended_tests.zig");
+    _ = @import("regex/extended_nullable_tests.zig");
+    _ = @import("regex/lookbehind_width_tests.zig");
     _ = @import("regex/pcre2_compat_tests.zig");
     _ = @import("regex/api_tests.zig");
     _ = @import("regex/set_tests.zig");
@@ -777,6 +779,7 @@ test {
     _ = @import("regex/emoji_tests.zig");
     _ = @import("regex/grapheme_assertion_tests.zig");
     _ = @import("regex/word_boundary_tests.zig");
+    _ = @import("regex/word_reverse_tests.zig");
     _ = @import("regex/sentence_boundary_tests.zig");
     _ = @import("regex/non_atomic_tests.zig");
     _ = @import("regex/script_run_tests.zig");

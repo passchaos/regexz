@@ -107,7 +107,7 @@ pub const Program = struct {
     /// Index of the whole-program accept instruction.
     accept: usize = 0,
     capture_count: u16 = 0,
-    /// Hidden slots used by non-atomic lookaround position saves.
+    /// Hidden slots used by lookaround, script runs, and repeat progress.
     extra_slots: u16 = 0,
     /// Exact UTF-8 bytes when the whole pattern is a plain literal. Full
     /// matching can then bypass the NFA entirely.
@@ -294,6 +294,9 @@ const Builder = struct {
     /// Emit `.star` for greedy unbounded single-set loops. Disabled for
     /// extended programs, whose backtracking VM handles the split form.
     specialize_loops: bool = true,
+    /// Guard nullable unbounded repeats in the extended backtracking VM.
+    /// Linear engines already deduplicate their epsilon closures.
+    guard_nullable_loops: bool = false,
     /// Insert `.reset_captures` at the start of each repetition iteration.
     capture_reset: bool = false,
     /// Insert callout 255 before consuming atoms.
@@ -364,7 +367,81 @@ const Builder = struct {
         return self.node(child, continuation);
     }
 
+    /// Conservative nullability. References and calls depend on runtime
+    /// captures/recursion, so they must be treated as potentially empty.
+    /// Unlike the parser's pure zero-width test, this includes optional and
+    /// alternating consuming bodies, whose empty paths can form a cycle.
+    fn mayMatchEmpty(value: *const model.Node) bool {
+        return switch (value.*) {
+            .byte, .set, .grapheme, .string_property, .fail => false,
+            .group, .atomic => |child| mayMatchEmpty(child),
+            .capture => |capture| mayMatchEmpty(capture.child),
+            .pair => |pair| mayMatchEmpty(pair.left) and mayMatchEmpty(pair.right),
+            .alternate => |pair| mayMatchEmpty(pair.left) or mayMatchEmpty(pair.right),
+            .repeat => |repeat| repeat.minimum == 0 or mayMatchEmpty(repeat.child),
+            .script_run => |run| mayMatchEmpty(run.child),
+            .conditional => |cond| mayMatchEmpty(cond.yes) or
+                (if (cond.no) |no| mayMatchEmpty(no) else true),
+            else => true,
+        };
+    }
+
+    fn pureEmpty(value: *const model.Node) bool {
+        return switch (value.*) {
+            .empty, .flag_change => true,
+            .group => |child| pureEmpty(child),
+            .pair => |pair| pureEmpty(pair.left) and pureEmpty(pair.right),
+            .alternate => |pair| pureEmpty(pair.left) and pureEmpty(pair.right),
+            .lookaround => |look| !look.negative and !look.behind and !look.non_atomic and pureEmpty(look.child),
+            else => false,
+        };
+    }
+
+    const AtomKind = enum { byte, rune };
+
+    /// A successful pure atom has exactly one possible end position. Even
+    /// overlapping rune alternatives consume the same decoded scalar, so an
+    /// atomic wrapper cannot change their result. Keep the original wrapper
+    /// and any empty assertions in the compiled body.
+    fn singleAtomKind(value: *const model.Node) ?AtomKind {
+        return switch (value.*) {
+            .byte => .byte,
+            .set => .rune,
+            .group, .atomic => |child| singleAtomKind(child),
+            .pair => |pair| if (pureEmpty(pair.left)) singleAtomKind(pair.right) else if (pureEmpty(pair.right)) singleAtomKind(pair.left) else null,
+            .alternate => |pair| blk: {
+                const left = singleAtomKind(pair.left) orelse break :blk null;
+                const right = singleAtomKind(pair.right) orelse break :blk null;
+                break :blk if (left == right) left else null;
+            },
+            else => null,
+        };
+    }
+
     fn repeatNode(self: *Builder, repeat: anytype, continuation: usize) model.Error!usize {
+        if (repeat.maximum == null and repeat.minimum <= 1 and !repeat.possessive and !self.auto_callout) {
+            var child = repeat.child;
+            var nested = false;
+            while (true) {
+                var transparent = child;
+                while (transparent.* == .group) transparent = transparent.group;
+                if (transparent.* != .repeat) break;
+                const inner = transparent.repeat;
+                if (inner.maximum != null or inner.minimum != 1 or inner.possessive or inner.lazy != repeat.lazy) break;
+                nested = true;
+                child = inner.child;
+            }
+            if (nested and singleAtomKind(child) != null) {
+                // `(atom+)*` / `(atom+)+` with equal priorities enumerate
+                // distinct endpoints in the same order as `atom*` / `atom+`.
+                // Removing their duplicate partitions avoids exponential
+                // backtracking. A lazy inner minimum above one would skip
+                // endpoints, so it must not be folded by this rule.
+                var flat = repeat;
+                flat.child = child;
+                return self.repeatNode(flat, continuation);
+            }
+        }
         if (repeat.maximum == null and !repeat.lazy and self.specialize_loops and repeat.child.* == .set) {
             // `x{min,}` over a single set: emit `min` mandatory copies and
             // one greedy star. The star backtracks by re-entering the loop
@@ -384,6 +461,34 @@ const Builder = struct {
                     .{ .split = .{ .left = child, .right = next } });
             }
             for (0..repeat.minimum) |_| next = try self.repeatChild(repeat.child, next);
+            return next;
+        }
+        if (self.guard_nullable_loops and mayMatchEmpty(repeat.child)) {
+            const slot = 2 * (@as(usize, self.capture_count) + 1) + self.extra_slots;
+            if (slot > std.math.maxInt(u16)) return error.RegexLimitExceeded;
+            self.extra_slots += 1;
+            const split = try self.emit(.{ .split = .{ .left = 0, .right = 0 } });
+            const child = try self.repeatChild(repeat.child, split);
+            const entry = try self.emit(.{ .save = .{ .slot = @intCast(slot), .next = child } });
+            self.instructions.items[split].split = if (repeat.lazy)
+                .{ .left = continuation, .right = entry }
+            else
+                .{ .left = entry, .right = continuation };
+            self.instructions.items[split].split.progress = .{ .slot = @intCast(slot), .exit = continuation };
+            if (repeat.minimum == 0) {
+                // A fresh entry still chooses between zero iterations and
+                // the first body. Only a completed empty iteration is
+                // stopped; re-entering this repeat must run that body again.
+                return self.emit(if (repeat.lazy)
+                    .{ .split = .{ .left = continuation, .right = entry } }
+                else
+                    .{ .split = .{ .left = entry, .right = continuation } });
+            }
+            // Mandatory copies may all be empty. Seed the guard only at the
+            // final required iteration, whose body is reused by the loop.
+            next = entry;
+            var remaining = repeat.minimum - 1;
+            while (remaining != 0) : (remaining -= 1) next = try self.repeatChild(repeat.child, next);
             return next;
         }
         if (repeat.minimum == 0) {
@@ -2573,6 +2678,7 @@ pub fn compile(allocator: std.mem.Allocator, parsed: model.ParseResult, limits: 
         .group_starts = group_starts,
         .group_compiled = group_compiled,
         .specialize_loops = !extended,
+        .guard_nullable_loops = extended,
         .capture_reset = limits.capture_reset,
         .auto_callout = limits.auto_callout,
         .capture_count = parsed.capture_count,

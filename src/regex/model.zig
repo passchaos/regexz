@@ -385,6 +385,10 @@ pub const Instruction = union(enum) {
         /// and execution can jump straight to `right`.
         first: FirstSet = .{ .nonascii = true, .empty = true },
         skip: bool = false,
+        /// Extended nullable unbounded repetition: `slot` holds this
+        /// iteration's starting position. An empty iteration goes directly
+        /// to `exit`, retaining its captures and its body's other choices.
+        progress: ?struct { slot: u16, exit: usize } = null,
     },
     assertion: struct { kind: Assertion, next: usize },
     /// Zero-width set assertion. The set is tested against the rune at the

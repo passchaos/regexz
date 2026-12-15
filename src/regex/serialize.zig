@@ -12,7 +12,7 @@ const Program = @import("compile.zig").Program;
 const required_literals = @import("required_literals.zig");
 
 const magic = "RGXZ";
-const version: u16 = 4;
+const version: u16 = 5;
 const max_instructions: u32 = 1 << 20;
 const max_ranges: u32 = 1 << 20;
 const max_names: u32 = 1 << 16;
@@ -217,6 +217,11 @@ fn writeInstruction(writer: *Writer, instruction: model.Instruction) !void {
             try writer.boolean(split.alternation);
             try writer.firstSet(split.first);
             try writer.boolean(split.skip);
+            try writer.boolean(split.progress != null);
+            if (split.progress) |progress| {
+                try writer.u16v(progress.slot);
+                try writer.u32v(@intCast(progress.exit));
+            }
         },
         .assertion => |assertion| {
             try writer.byte(@intFromEnum(Tag.assertion));
@@ -392,7 +397,7 @@ fn writeInstruction(writer: *Writer, instruction: model.Instruction) !void {
     }
 }
 
-fn readInstruction(reader: *Reader, allocator: std.mem.Allocator) !model.Instruction {
+fn readInstruction(reader: *Reader, allocator: std.mem.Allocator, format_version: u16) !model.Instruction {
     const tag_value = try reader.byte();
     if (tag_value > @intFromEnum(Tag.backref_groups)) return error.InvalidRegex;
     const tag: Tag = @enumFromInt(tag_value);
@@ -404,13 +409,22 @@ fn readInstruction(reader: *Reader, allocator: std.mem.Allocator) !model.Instruc
         .literal_rune => .{ .literal_rune = .{ .value = @intCast(try reader.u32v()), .next = @intCast(try reader.u32v()) } },
         .consume => .{ .consume = .{ .set = try reader.set(allocator), .next = @intCast(try reader.u32v()) } },
         .star => .{ .star = .{ .set = try reader.set(allocator), .next = @intCast(try reader.u32v()), .backtrack = try reader.boolean() } },
-        .split => .{ .split = .{
-            .left = @intCast(try reader.u32v()),
-            .right = @intCast(try reader.u32v()),
-            .alternation = try reader.boolean(),
-            .first = try reader.firstSet(),
-            .skip = try reader.boolean(),
-        } },
+        .split => blk: {
+            var instruction = model.Instruction{ .split = .{
+                .left = @intCast(try reader.u32v()),
+                .right = @intCast(try reader.u32v()),
+                .alternation = try reader.boolean(),
+                .first = try reader.firstSet(),
+                .skip = try reader.boolean(),
+            } };
+            if (format_version >= 5 and try reader.boolean()) {
+                instruction.split.progress = .{
+                    .slot = try reader.u16v(),
+                    .exit = @intCast(try reader.u32v()),
+                };
+            }
+            break :blk instruction;
+        },
         .assertion => blk: {
             const kind_value = try reader.byte();
             if (kind_value > @intFromEnum(model.Assertion.not_after_cr)) return error.InvalidRegex;
@@ -601,7 +615,8 @@ pub fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) model.Error!
     var reader = Reader{ .data = bytes };
     if (bytes.len < magic.len or !std.mem.eql(u8, bytes[0..magic.len], magic)) return error.InvalidRegex;
     reader.pos = magic.len;
-    if (try reader.u16v() != version) return error.InvalidRegex;
+    const format_version = try reader.u16v();
+    if (format_version != 4 and format_version != version) return error.InvalidRegex;
     const flags = try reader.u16v();
     const newline_value = (flags >> 3) & 7;
     if (newline_value > @intFromEnum(model.Newline.nul)) return error.InvalidRegex;
@@ -661,7 +676,7 @@ pub fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) model.Error!
     const limit_depth: usize = if (flags & (1 << 9) != 0) @intCast(try reader.u64v()) else std.math.maxInt(usize);
     const limit_heap_choices: usize = if (flags & (1 << 10) != 0) @intCast(try reader.u64v()) else std.math.maxInt(usize);
     const instructions = try allocator.alloc(model.Instruction, count);
-    for (instructions) |*instruction| instruction.* = try readInstruction(&reader, allocator);
+    for (instructions) |*instruction| instruction.* = try readInstruction(&reader, allocator, format_version);
     if (reader.pos != bytes.len) return error.InvalidRegex;
     const program = Program{
         .instructions = instructions,
@@ -696,7 +711,8 @@ pub fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) model.Error!
 
 fn validate(program: Program) model.Error!void {
     const count = program.instructions.len;
-    const slot_count = 2 * (@as(usize, program.capture_count) + 1) + program.extra_slots;
+    const user_slot_count = 2 * (@as(usize, program.capture_count) + 1);
+    const slot_count = user_slot_count + program.extra_slots;
     if (program.start >= count or program.body >= count or program.accept >= count) return error.InvalidRegex;
     for (program.instructions) |instruction| switch (instruction) {
         .accept, .sub_accept, .fail, .accept_verb, .ret => {},
@@ -705,7 +721,15 @@ fn validate(program: Program) model.Error!void {
         .literal_rune => |literal| if (literal.next >= count) return error.InvalidRegex,
         .consume => |consume| if (consume.next >= count) return error.InvalidRegex,
         .star => |star| if (star.next >= count) return error.InvalidRegex,
-        .split => |split| if (split.left >= count or split.right >= count) return error.InvalidRegex,
+        .split => |split| {
+            if (split.left >= count or split.right >= count) return error.InvalidRegex;
+            if (split.progress) |progress| {
+                if (!program.extended or split.alternation or
+                    progress.slot < user_slot_count or progress.slot >= slot_count or
+                    progress.exit >= count or
+                    (progress.exit != split.left and progress.exit != split.right)) return error.InvalidRegex;
+            }
+        },
         .assertion => |assertion| if (assertion.next >= count) return error.InvalidRegex,
         .lookahead => |look| if (look.next >= count) return error.InvalidRegex,
         .lookaround => |look| if (look.child >= count or look.next >= count) return error.InvalidRegex,

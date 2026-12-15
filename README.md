@@ -51,6 +51,8 @@ The engine picks the execution strategy automatically:
 - Set-lookahead `(?=set)` / `(?!set)` stays on the linear path when the body is
   a single set atom.
 - Extended features:
+  - Empty unbounded-repeat progress uses hidden slots and capture trails; safe single-atom nested repeats share one loop.
+  - Finite lookbehind windows are cached from compiled instructions, preserving UTF-8 candidate alignment and partial-query behavior. Previous-rune decoding stays within four preceding bytes. See [validation](docs/evidence/rust-word-context.md).
   - General lookahead and lookbehind: `(?=...)`, `(?!...)`, `(?<=...)`,
     `(?<!...)` (variable-length lookbehind is supported and budgeted), with
     PCRE2 alphabetic synonyms `(*pla:...)`, `(*nla:...)`, `(*plb:...)`, and
@@ -219,7 +221,7 @@ The engine picks the execution strategy automatically:
     exactly, and keeps memory bounded by the longest pending match.
   - Compiled-program serialization: `Program.serialize` /
     `Program.deserialize` use a versioned, validated binary format for
-    cross-process caches. Deserialize into an arena and keep it alive for the
+    cross-process caches. Format v5 preserves nullable-repeat guards and reads v4; lookbehind width caches are recomputed. Deserialize into an arena and keep it alive for the
     program's lifetime.
   - Compile diagnostics: `diagnose` reports the byte offset and kind
     (`syntax`, `unsupported`, `limit`) where a pattern failed to compile.

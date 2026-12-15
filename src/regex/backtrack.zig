@@ -13,6 +13,7 @@ const script_run = @import("script_run.zig");
 const newline_mod = @import("newline.zig");
 const word_boundary = @import("word_boundary.zig");
 const sentence_boundary = @import("sentence_boundary.zig");
+const width_mod = @import("width.zig");
 const unset = std.math.maxInt(usize);
 
 pub const Error = model.Error;
@@ -112,8 +113,10 @@ fn runeLenAt(input: []const u8, offset: usize) usize {
 fn runeBefore(input: []const u8, offset: usize) ?u21 {
     if (offset == 0) return null;
     var start = offset - 1;
-    while (start > 0 and (input[start] & 0xc0) == 0x80) start -= 1;
-    return if (runeAt(input, start)) |rune| rune.value else null;
+    while (start > 0 and offset - start < 4 and (input[start] & 0xc0) == 0x80) start -= 1;
+    // Only the preceding prefix may establish the previous scalar. Decoding
+    // from the whole subject would read past an offset inside a UTF-8 rune.
+    return if (runeAt(input[0..offset], start)) |rune| rune.value else null;
 }
 
 fn position(input: []const u8, offset: usize, attempt_start: usize, subject_end: usize, newline_mode: model.Newline) Position {
@@ -139,7 +142,7 @@ pub const Workspace = struct {
     program: Program,
     limits: model.Limits,
     slots: []usize,
-    /// Number of user-visible capture slots (hidden lookaround slots follow).
+    /// Number of user-visible capture slots (hidden VM slots follow).
     user_slot_count: usize,
     best_slots: []usize,
     choices: std.ArrayList(Choice) = .empty,
@@ -152,9 +155,15 @@ pub const Workspace = struct {
     /// slots already recorded in `touched` for the current return.
     scratch_seen: []bool,
     scratch_touched: std.ArrayList(Trail) = .empty,
+    /// Maximum byte widths from final instructions, allocated only when the
+    /// program contains lookbehind. Unknown entries retain exhaustive scans.
+    lookbehind_widths: ?[]usize = null,
     steps: usize = 0,
     depth: usize = 0,
     partial: bool = false,
+    /// Non-atomic lookbehind can retain partial evidence from failed starts.
+    /// Partial queries keep its exhaustive scan even when consumption is bounded.
+    tracking_partial: bool = false,
     mark: ?u16 = null,
     mark_pos: usize = 0,
     best_mark: ?u16 = null,
@@ -195,6 +204,8 @@ pub const Workspace = struct {
         var scratch_touched: std.ArrayList(Trail) = .empty;
         errdefer scratch_touched.deinit(allocator);
         try scratch_touched.ensureTotalCapacity(allocator, slot_count);
+        const lookbehind_widths = if (width_mod.hasLookbehind(program)) try width_mod.analyze(allocator, program) else null;
+        errdefer if (lookbehind_widths) |widths| allocator.free(widths);
         return .{
             .allocator = allocator,
             .program = program,
@@ -206,6 +217,7 @@ pub const Workspace = struct {
             .returns = returns,
             .scratch_seen = scratch_seen,
             .scratch_touched = scratch_touched,
+            .lookbehind_widths = lookbehind_widths,
         };
     }
 
@@ -218,6 +230,7 @@ pub const Workspace = struct {
         self.allocator.free(self.scratch_seen);
         self.allocator.free(self.slots);
         self.allocator.free(self.best_slots);
+        if (self.lookbehind_widths) |widths| self.allocator.free(widths);
         self.* = undefined;
     }
 
@@ -329,13 +342,32 @@ pub const Workspace = struct {
         return true;
     }
 
+    fn lookbehindLowerBound(self: *Workspace, input: []const u8, child: usize, pos: usize) usize {
+        const widths = self.lookbehind_widths orelse return 0;
+        const width = widths[child];
+        if (width == width_mod.unknown) return 0;
+        const lower = pos -| width;
+        // The exhaustive scanner starts at zero and steps over valid UTF-8
+        // runes, treating malformed bytes individually. If the new lower
+        // bound lies inside a valid rune, resume at its end. A valid lead can
+        // be at most three bytes earlier; malformed continuation bytes must
+        // remain eligible starts, including in patched byte programs.
+        var distance: usize = 1;
+        while (distance <= @min(lower, 3)) : (distance += 1) {
+            if (runeAt(input, lower - distance)) |rune| {
+                if (rune.len > distance) return lower - distance + rune.len;
+            }
+        }
+        return lower;
+    }
+
     fn lookaround(self: *Workspace, input: []const u8, child: usize, negative: bool, behind: bool, pos: usize) Error!bool {
         const trail_base = self.trail.items.len;
         const choice_base = self.choices.items.len;
         const saved_partial = self.partial;
         var matched = false;
         if (behind) {
-            var start: usize = 0;
+            var start = self.lookbehindLowerBound(input, child, pos);
             while (start <= pos) : (start += runeLenAt(input, start)) {
                 if (try self.run(input, child, start, .{ .sub = pos }, choice_base, trail_base) != null) {
                     matched = true;
@@ -680,6 +712,16 @@ pub const Workspace = struct {
                     continue;
                 },
                 .split => |*split| {
+                    if (split.progress) |progress| {
+                        if (self.slots[progress.slot] == pos) {
+                            // Stop after one empty iteration without dropping
+                            // its captures or the body's alternative choices.
+                            // The saved start is trailed like captures, so a
+                            // consuming retry or nested re-entry can proceed.
+                            pc = progress.exit;
+                            continue;
+                        }
+                    }
                     if (self.choices.items.len >= self.limits.max_backtrack_choices) {
                         return error.RegexLimitExceeded;
                     }
@@ -722,7 +764,7 @@ pub const Workspace = struct {
                     // Hidden slots are scratch state: every entry through this
                     // instruction reinitializes them, so they are not trailed.
                     self.slots[look.target_slot] = pos;
-                    self.slots[look.start_slot] = 0;
+                    self.slots[look.start_slot] = if (self.tracking_partial) 0 else self.lookbehindLowerBound(input, look.child, pos);
                     if (try self.lookbehindStart(input, look.target_slot, look.start_slot, look.scan_pc)) |start| {
                         pos = start;
                         pc = look.child;
@@ -945,6 +987,8 @@ pub const Workspace = struct {
     /// Full-match partiality for extended programs: `full` when the input
     /// matches, `partial` when it is a proper prefix of a possible match.
     pub fn partialMatch(self: *Workspace, input: []const u8) Error!model.PartialResult {
+        self.tracking_partial = true;
+        defer self.tracking_partial = false;
         self.steps = 0;
         self.resetRun(0);
         self.subject_end = input.len;
