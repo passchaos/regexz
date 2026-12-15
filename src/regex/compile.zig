@@ -289,6 +289,9 @@ const Builder = struct {
     allocator: std.mem.Allocator,
     limits: model.Limits,
     linear_bytes: bool = false,
+    /// New nullable-atom folding is restricted to regular capture-free
+    /// programs; legacy positive-atom folding remains unchanged.
+    normalize_nullable_atoms: bool = false,
     instructions: std.ArrayList(model.Instruction) = .empty,
     sub_accept: usize = 0,
     ret: usize = 0,
@@ -412,6 +415,7 @@ const Builder = struct {
         return switch (value.*) {
             .byte => .byte,
             .set => .rune,
+            .native => |atom| if (atom == .byte_set) .byte else null,
             .group, .atomic => |child| singleAtomKind(child),
             .pair => |pair| if (pureEmpty(pair.left)) singleAtomKind(pair.right) else if (pureEmpty(pair.right)) singleAtomKind(pair.left) else null,
             .alternate => |pair| blk: {
@@ -423,30 +427,36 @@ const Builder = struct {
         };
     }
 
-    fn repeatNode(self: *Builder, repeat: anytype, continuation: usize) model.Error!usize {
-        if (repeat.maximum == null and repeat.minimum <= 1 and !repeat.possessive and !self.auto_callout) {
-            var child = repeat.child;
-            var nested = false;
-            while (true) {
-                var transparent = child;
-                while (transparent.* == .group) transparent = transparent.group;
-                if (transparent.* != .repeat) break;
-                const inner = transparent.repeat;
-                if (inner.maximum != null or inner.minimum != 1 or inner.possessive or inner.lazy != repeat.lazy) break;
-                nested = true;
-                child = inner.child;
-            }
-            if (nested and singleAtomKind(child) != null) {
-                // `(atom+)*` / `(atom+)+` with equal priorities enumerate
-                // distinct endpoints in the same order as `atom*` / `atom+`.
-                // Removing their duplicate partitions avoids exponential
-                // backtracking. A lazy inner minimum above one would skip
-                // endpoints, so it must not be folded by this rule.
-                var flat = repeat;
-                flat.child = child;
-                return self.repeatNode(flat, continuation);
-            }
+    fn flattenedRepeat(repeat: anytype, nullable: bool) ?@TypeOf(repeat) {
+        if (repeat.maximum != null or repeat.minimum > 1 or repeat.possessive) return null;
+        var child = repeat.child;
+        var minimum = repeat.minimum;
+        var nested = false;
+        while (true) {
+            var transparent = child;
+            while (transparent.* == .group) transparent = transparent.group;
+            if (transparent.* != .repeat) break;
+            const inner = transparent.repeat;
+            if (inner.maximum != null or inner.minimum > 1 or
+                (inner.minimum == 0 and !nullable) or inner.possessive or inner.lazy != repeat.lazy) break;
+            nested = true;
+            minimum *= inner.minimum;
+            child = inner.child;
         }
+        if (!nested or singleAtomKind(child) == null) return null;
+        // Each atom has one possible end. With equal greediness, removing
+        // duplicate partitions keeps distinct ends in the same order. All
+        // levels admit consecutive counts from 0 or 1, so there is no gap.
+        // An inner star also makes every required outer iteration nullable.
+        var flat = repeat;
+        flat.child = child;
+        flat.minimum = minimum;
+        return flat;
+    }
+
+    fn repeatNode(self: *Builder, repeat: anytype, continuation: usize) model.Error!usize {
+        if (!self.auto_callout) if (flattenedRepeat(repeat, self.normalize_nullable_atoms)) |flat|
+            return self.repeatNode(flat, continuation);
         if (repeat.maximum == null and !repeat.lazy and self.specialize_loops and repeat.child.* == .set) {
             // `x{min,}` over a single set: emit `min` mandatory copies and
             // one greedy star. The star backtracks by re-entering the loop
@@ -2691,9 +2701,52 @@ fn annotateSplits(instructions: []model.Instruction, first: []const model.FirstS
     };
 }
 
-pub fn compile(allocator: std.mem.Allocator, parsed: model.ParseResult, limits: model.Limits) model.Error!Program {
+fn repeatNodeValue(allocator: std.mem.Allocator, value: model.Node) std.mem.Allocator.Error!*const model.Node {
+    const node = try allocator.create(model.Node);
+    node.* = value;
+    return node;
+}
+
+/// Share the same safe repeat folding with AST analyses. No existing node or
+/// range is mutated, and unchanged subtrees retain their original identity.
+fn normalizeRepeatTree(allocator: std.mem.Allocator, node: *const model.Node) model.Error!*const model.Node {
+    return switch (node.*) {
+        .group => |child| blk: {
+            const normalized = try normalizeRepeatTree(allocator, child);
+            break :blk if (normalized == child) node else try repeatNodeValue(allocator, .{ .group = normalized });
+        },
+        inline .pair, .alternate => |pair, tag| blk: {
+            const left = try normalizeRepeatTree(allocator, pair.left);
+            const right = try normalizeRepeatTree(allocator, pair.right);
+            break :blk if (left == pair.left and right == pair.right) node else try repeatNodeValue(allocator, @unionInit(model.Node, @tagName(tag), .{ .left = left, .right = right }));
+        },
+        .repeat => |repeat| blk: {
+            var normalized = repeat;
+            normalized.child = try normalizeRepeatTree(allocator, repeat.child);
+            // Repetition of an effect-free empty body remains empty for full
+            // matching too, so the existing literal/zero-width paths apply.
+            if (Builder.pureEmpty(normalized.child)) break :blk try repeatNodeValue(allocator, .empty);
+            if (Builder.flattenedRepeat(normalized, true)) |flat|
+                break :blk try repeatNodeValue(allocator, .{ .repeat = flat });
+            break :blk if (normalized.child == repeat.child) node else try repeatNodeValue(allocator, .{ .repeat = normalized });
+        },
+        else => node,
+    };
+}
+
+pub fn compile(allocator: std.mem.Allocator, input_parsed: model.ParseResult, limits: model.Limits) model.Error!Program {
+    var parsed = input_parsed;
     const extended = parsed.extended or limits.auto_callout;
     if (parsed.linear_bytes and (extended or limits.longest)) return error.UnsupportedRegexFeature;
+    const normalize_nullable_atoms = !extended and parsed.capture_count == 0;
+    if (normalize_nullable_atoms) {
+        parsed.root = try normalizeRepeatTree(allocator, parsed.root);
+        if (parsed.root != input_parsed.root and parsed.group_nodes.len != 0) {
+            const nodes = try allocator.dupe(*const model.Node, parsed.group_nodes);
+            nodes[0] = parsed.root;
+            parsed.group_nodes = nodes;
+        }
+    }
     const group_count = parsed.group_nodes.len;
     const group_starts = try allocator.alloc(usize, group_count);
     defer allocator.free(group_starts);
@@ -2705,6 +2758,7 @@ pub fn compile(allocator: std.mem.Allocator, parsed: model.ParseResult, limits: 
         .allocator = allocator,
         .limits = limits,
         .linear_bytes = parsed.linear_bytes,
+        .normalize_nullable_atoms = normalize_nullable_atoms,
         .group_nodes = parsed.group_nodes,
         .group_starts = group_starts,
         .group_compiled = group_compiled,
@@ -2744,6 +2798,7 @@ pub fn compile(allocator: std.mem.Allocator, parsed: model.ParseResult, limits: 
             .notempty_atstart = parsed.notempty_atstart,
             .no_start_opt = parsed.no_start_opt,
             .ucp_word = null,
+            .zero_width = zero_width_mod.analyze(parsed.root, parsed.newline),
         }, limits);
     }
 

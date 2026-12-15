@@ -112,6 +112,16 @@ fn expand(node: *const model.Node, base: Path, out: *[Plan.max_paths]Path, count
             path.slot_count += 2;
             return expand(capture.child, path, out, count, depth + 1);
         },
+        .repeat => |repeat| {
+            // This is a search-only plan. A lazy zero-iteration choice wins
+            // without executing the body, although full matching may later
+            // consume it. Captures inside that skipped body stay unset.
+            if (repeat.possessive or repeat.minimum != 0 or (!repeat.lazy and repeat.maximum != 0)) return false;
+            if (count.* == Plan.max_paths) return false;
+            out[count.*] = base;
+            count.* += 1;
+            return true;
+        },
         .alternate => |pair| {
             return expand(pair.left, base, out, count, depth + 1) and
                 expand(pair.right, base, out, count, depth + 1);

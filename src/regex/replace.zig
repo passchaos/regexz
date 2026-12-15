@@ -24,6 +24,7 @@ const LineHeadingShape = @import("compile.zig").LineHeadingShape;
 const pike = @import("pike.zig");
 const backtrack = @import("backtrack.zig");
 const search_dfa = @import("search_dfa.zig");
+const search_graph = @import("search_graph.zig");
 const deferred_utf8 = @import("deferred_utf8_run.zig");
 const utf8_run_search = @import("utf8_run_search.zig");
 const prefilter = @import("prefilter.zig");
@@ -203,9 +204,12 @@ pub const Workspace = struct {
     choices: std.ArrayList(Choice) = .empty,
     trail: std.ArrayList(Trail) = .empty,
     steps: usize = 0,
+    /// Original offset of this search, retained while trying later starts.
+    /// NOTEMPTY_ATSTART rejects empties only at this offset.
+    search_origin: usize = 0,
     pike_eligible: bool = false,
-    /// A successful legal budget fallback selects Pike for later searches
-    /// with this immutable program, avoiding repeated interpreter exhaustion.
+    /// A supported epsilon cycle selects Pike at initialization. Successful
+    /// legal budget fallbacks also retain Pike for later searches.
     pike_active: bool = false,
     pike_workspace: ?pike.Workspace = null,
     backtrack_workspace: ?backtrack.Workspace = null,
@@ -357,6 +361,120 @@ pub const Workspace = struct {
     line_start_only: bool = false,
     first_filter: prefilter.FirstFilter,
 
+    fn cycleSuccessor(program: Program, pc: usize, edge: usize, epsilon_only: bool) ?usize {
+        return switch (program.instructions[pc]) {
+            inline .consume, .literal_byte, .literal_rune => |value| if (!epsilon_only and edge == 0) value.next else null,
+            .split => |split| switch (edge) {
+                0 => split.left,
+                1 => split.right,
+                else => null,
+            },
+            inline .save, .assertion, .lookahead, .star, .reset_captures => |value| if (edge == 0) value.next else null,
+            .dispatch => |dispatch| blk: {
+                const branches = program.dispatches[dispatch.table].branches;
+                break :blk if (edge < branches.len) branches[edge] else null;
+            },
+            else => null,
+        };
+    }
+
+    fn eagerPike(allocator: std.mem.Allocator, program: Program, limits: model.Limits) std.mem.Allocator.Error!bool {
+        if (program.extended or limits.longest or !limits.linear_fallback or !pike.eligible(program)) return false;
+        const count = program.instructions.len;
+        if (program.start >= count or program.body >= count) return false;
+        const slots = 2 * (@as(usize, program.trackedCaptures()) + 1);
+        for (program.instructions) |instruction| switch (instruction) {
+            .accept, .fail, .split, .literal_rune, .sub_accept, .ret => {},
+            .literal_byte => |literal| if (literal.value >= 128) return false,
+            .consume => |consume| if (consume.byte_mode) return false,
+            .star, .lookahead => {},
+            .save => |save| if (save.slot >= slots) return false,
+            .reset_captures => |reset| if (reset.first > reset.last or reset.last > slots) return false,
+            .dispatch => |dispatch| if (dispatch.table >= program.dispatches.len) return false,
+            .assertion => |assertion| switch (assertion.kind) {
+                .start_text,
+                .end_text,
+                .end_text_or_newline,
+                .start_line,
+                .end_line,
+                .word_boundary,
+                .no_word_boundary,
+                .not_after_cr,
+                => {},
+                else => return false,
+            },
+            // The legacy Pike engine advances by runes. Raw-byte paths and
+            // its unsupported or approximate assertions must retain the
+            // existing engine selection, even when their graph is cyclic.
+            else => return false,
+        };
+        // Every directed cycle contains a non-descending edge. Thompson's
+        // ordinary acyclic programs point back toward their continuations,
+        // so this proof avoids scratch allocations for those fast paths.
+        var possible_cycle = false;
+        for (0..count) |pc| {
+            var edge: usize = 0;
+            while (cycleSuccessor(program, pc, edge, true)) |next| : (edge += 1) {
+                if (next >= pc) {
+                    possible_cycle = true;
+                    break;
+                }
+            }
+            if (possible_cycle) break;
+        }
+        if (!possible_cycle) return false;
+        var walk = try search_graph.Walk.init(allocator, count);
+        defer walk.deinit(allocator);
+        // Discover through every edge, including consuming instructions.
+        // Mark on push so multi-way dispatches never queue a node twice.
+        walk.push(program.body);
+        walk.seen[program.body] = 1;
+        if (program.start != program.body) {
+            walk.push(program.start);
+            walk.seen[program.start] = 1;
+        }
+        var reachable: usize = 0;
+        while (walk.pending != 0) {
+            walk.pending -= 1;
+            const pc = walk.stack[walk.pending];
+            if (program.instructions[pc] == .sub_accept or program.instructions[pc] == .ret) return false;
+            reachable += 1;
+            var edge: usize = 0;
+            while (cycleSuccessor(program, pc, edge, false)) |next| : (edge += 1) {
+                if (next >= count) return false;
+                if (walk.seen[next] != 0) continue;
+                walk.seen[next] = 1;
+                walk.push(next);
+            }
+        }
+        const incoming = try allocator.alloc(usize, count);
+        defer allocator.free(incoming);
+        @memset(incoming, 0);
+        for (0..count) |pc| {
+            if (walk.seen[pc] == 0) continue;
+            var edge: usize = 0;
+            while (cycleSuccessor(program, pc, edge, true)) |next| : (edge += 1) {
+                if (incoming[next] == std.math.maxInt(usize)) return false;
+                incoming[next] += 1;
+            }
+        }
+        // Topologically remove the reachable epsilon graph. A consuming
+        // edge may make a cycle reachable, but cannot keep this graph cyclic.
+        for (0..count) |pc| if (walk.seen[pc] != 0 and incoming[pc] == 0) walk.push(pc);
+        var removed: usize = 0;
+        while (walk.pending != 0) {
+            walk.pending -= 1;
+            const pc = walk.stack[walk.pending];
+            removed += 1;
+            var edge: usize = 0;
+            while (cycleSuccessor(program, pc, edge, true)) |next| : (edge += 1) {
+                incoming[next] -= 1;
+                if (incoming[next] == 0) walk.push(next);
+            }
+        }
+        return removed != reachable;
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         program: Program,
@@ -384,6 +502,22 @@ pub const Workspace = struct {
                 .pike_eligible = true,
                 .pike_workspace = try pike.Workspace.init(allocator, program),
                 .search_dfa_ineligible = true,
+                .first_filter = prefilter.FirstFilter.init(program.first),
+            };
+        }
+        if (try eagerPike(allocator, program, effective)) {
+            return .{
+                .allocator = allocator,
+                .program = program,
+                .limits = effective,
+                .slots = slots,
+                .best_slots = best_slots,
+                .pike_eligible = true,
+                .pike_active = true,
+                .pike_workspace = try pike.Workspace.init(allocator, program),
+                .search_dfa_ineligible = true,
+                .start_anchored = startsAtTextStart(program),
+                .line_start_only = startsAtLineStart(program),
                 .first_filter = prefilter.FirstFilter.init(program.first),
             };
         }
@@ -1087,6 +1221,7 @@ pub const Workspace = struct {
         if (self.program.linear_bytes) return self.pikeFind(input, search_start);
         if (self.start_anchored and search_start != 0) return null;
         if (self.usesPike()) return self.findInternal(input, search_start);
+        if (self.program.first.empty and (self.program.notempty or self.program.notempty_atstart)) return self.findInternal(input, search_start);
         // `(*NO_START_OPT)` makes verbs observe every start position, so the
         // literal/pair/DFA prefilters must not skip ahead.
         if (self.program.no_start_opt) return self.findInternal(input, search_start);
@@ -1650,7 +1785,9 @@ pub const Workspace = struct {
         if (self.pike_workspace == null) {
             self.pike_workspace = try pike.Workspace.init(self.allocator, self.program);
         }
-        const found = try self.pike_workspace.?.find(self.program, input, search_start) orelse return null;
+        var program = self.program;
+        if (!program.linear_bytes and search_start != self.search_origin) program.notempty_atstart = false;
+        const found = try self.pike_workspace.?.find(program, input, search_start) orelse return null;
         // The Pike slots point into its workspace; copy them so the returned
         // Match follows the same lifetime contract as the backtracking path.
         const count = @min(self.slots.len, found.slots.len);
@@ -1713,9 +1850,11 @@ pub const Workspace = struct {
     }
 
     /// Leftmost-first search honoring `(*NOTEMPTY)` and
-    /// `(*NOTEMPTY_ATSTART)`: rejected empty matches advance by one rune.
+    /// `(*NOTEMPTY_ATSTART)`: the VM rejects empties before abandoning the
+    /// current start, retaining same-position consuming alternatives.
     fn findInternal(self: *Workspace, input: []const u8, search_start: usize) Error!?Match {
         if (self.program.linear_bytes) return self.pikeFind(input, search_start);
+        self.search_origin = search_start;
         // The deterministic fast paths above never consume the step budget,
         // so the reset lives here instead of on every find call.
         if (!self.usesPike()) self.steps = 0;
@@ -1742,11 +1881,14 @@ pub const Workspace = struct {
         if (self.start_anchored and search_start != 0) return null;
         // `(*NO_START_OPT)`: verbs must see every start position, so skip
         // the literal/pair prefilters below.
-        const no_start_opt = self.program.no_start_opt;
-        switch (self.fast_kind) {
+        const skip_nullable_fast = self.program.first.empty and (self.program.notempty or self.program.notempty_atstart);
+        const no_start_opt = self.program.no_start_opt or skip_nullable_fast;
+        switch (if (skip_nullable_fast) FastKind.none else self.fast_kind) {
             .none => {
-                if (self.fast_branch) |*branch| {
-                    if (self.findFastBranch(branch, input, search_start)) |match| return match;
+                if (!skip_nullable_fast) {
+                    if (self.fast_branch) |*branch| {
+                        if (self.findFastBranch(branch, input, search_start)) |match| return match;
+                    }
                 }
             },
             .set_run => return self.findSetRun(self.simple_set.?, input, search_start),
@@ -1874,7 +2016,9 @@ pub const Workspace = struct {
         // programs. For capture programs the DFA ignores zero-width `save`
         // instructions, so replay the winning path to fill the slots; a
         // disagreement falls back to the interpreter below.
-        if (!self.limits.longest and !self.search_dfa_failed and !self.search_dfa_ineligible) {
+        if (!self.program.notempty and !self.program.notempty_atstart and
+            !self.limits.longest and !self.search_dfa_failed and !self.search_dfa_ineligible)
+        {
             if (self.requiredByteMiss(input, from)) return null;
             // A nullable first set disables the start prefilter, so patterns
             // like `.*foo` restart the DFA at every position. One literal
@@ -4163,6 +4307,11 @@ pub const Workspace = struct {
         return null;
     }
 
+    fn matchAllowed(self: *const Workspace, start: usize, end: usize) bool {
+        return end != start or (!self.program.notempty and
+            (!self.program.notempty_atstart or start != self.search_origin));
+    }
+
     /// Capture-free fast path: no slot trail, no per-instruction capture
     /// checks, and a small fixed choice stack. Falls back to `run` if the
     /// stack overflows.
@@ -4177,8 +4326,10 @@ pub const Workspace = struct {
             if (self.steps > self.limits.max_execution_steps) return error.RegexLimitExceeded;
             switch (self.program.instructions[pc]) {
                 .accept => {
-                    self.slots[1] = pos;
-                    return pos;
+                    if (self.matchAllowed(start, pos)) {
+                        self.slots[1] = pos;
+                        return pos;
+                    }
                 },
                 .byte => |next| if (pos < input.len) {
                     pos += 1;
@@ -4259,11 +4410,14 @@ pub const Workspace = struct {
                     // Capture-free matches end at the whole-program accept;
                     // fuse the final save to avoid one dispatch per match.
                     if (save.slot == 1 and save.next == self.program.accept and !self.limits.longest) {
-                        self.slots[1] = pos;
-                        return pos;
+                        if (self.matchAllowed(start, pos)) {
+                            self.slots[1] = pos;
+                            return pos;
+                        }
+                    } else {
+                        pc = save.next;
+                        continue;
                     }
-                    pc = save.next;
-                    continue;
                 },
                 .split => |*split| {
                     // A greedy `\C+` loop is a split whose left branch is the
@@ -4374,10 +4528,12 @@ pub const Workspace = struct {
             }
             switch (instructions[pc]) {
                 .accept => {
-                    if (!self.limits.longest) return pos;
-                    if (best_end == null or pos > best_end.?) {
-                        best_end = pos;
-                        @memcpy(self.best_slots, self.slots);
+                    if (self.matchAllowed(start, pos)) {
+                        if (!self.limits.longest) return pos;
+                        if (best_end == null or pos > best_end.?) {
+                            best_end = pos;
+                            @memcpy(self.best_slots, self.slots);
+                        }
                     }
                 },
                 .byte => |next| {
@@ -4493,23 +4649,28 @@ pub const Workspace = struct {
                     // is set by the caller and slot 1 is written on the accept
                     // path, so no trail entry is required.
                     if (capture_free) {
-                        if (save.slot == 1) {
-                            self.slots[1] = pos;
-                            if (save.next == self.program.accept and !self.limits.longest) return pos;
+                        if (save.slot == 1 and save.next == self.program.accept and !self.limits.longest) {
+                            if (self.matchAllowed(start, pos)) {
+                                self.slots[1] = pos;
+                                return pos;
+                            }
+                        } else {
+                            if (save.slot == 1) self.slots[1] = pos;
+                            pc = save.next;
+                            continue;
                         }
+                    } else {
+                        if (self.trail.items.len >= self.limits.max_capture_trail) {
+                            return error.RegexLimitExceeded;
+                        }
+                        try self.trail.append(self.allocator, .{
+                            .slot = save.slot,
+                            .old = self.slots[save.slot],
+                        });
+                        self.slots[save.slot] = pos;
                         pc = save.next;
                         continue;
                     }
-                    if (self.trail.items.len >= self.limits.max_capture_trail) {
-                        return error.RegexLimitExceeded;
-                    }
-                    try self.trail.append(self.allocator, .{
-                        .slot = save.slot,
-                        .old = self.slots[save.slot],
-                    });
-                    self.slots[save.slot] = pos;
-                    pc = save.next;
-                    continue;
                 },
                 .split => |*split| {
                     // Greedy `\C+` loop: consume the tail with one choice.

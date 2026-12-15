@@ -476,6 +476,8 @@ pub const Workspace = struct {
             for (self.current[0..current_count]) |thread| {
                 switch (program.instructions[thread.pc]) {
                     .accept => {
+                        if (offset == thread.start and (program.notempty or
+                            (program.notempty_atstart and thread.start == search_start))) continue;
                         @memcpy(self.best_slots, thread.slots);
                         self.best_slots[1] = offset;
                         recorded = .{ .start = thread.start, .end = offset, .slots = self.best_slots };

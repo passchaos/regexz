@@ -1192,3 +1192,264 @@ test "rune search DFA repeated lazy find counts all matches with linear work" {
         previous_steps = workspace.stats.rune_steps;
     }
 }
+
+fn epsilonPush(seen: []bool, pending: []usize, count: *usize, origin: usize, next: usize) bool {
+    if (next == origin) return true;
+    if (!seen[next]) {
+        seen[next] = true;
+        pending[count.*] = next;
+        count.* += 1;
+    }
+    return false;
+}
+
+fn hasEpsilonCycle(program: regex.Program) !bool {
+    const seen = try gpa.alloc(bool, program.instructions.len);
+    defer gpa.free(seen);
+    const pending = try gpa.alloc(usize, program.instructions.len);
+    defer gpa.free(pending);
+    for (0..program.instructions.len) |origin| {
+        @memset(seen, false);
+        seen[origin] = true;
+        pending[0] = origin;
+        var count: usize = 1;
+        while (count != 0) {
+            count -= 1;
+            switch (program.instructions[pending[count]]) {
+                .split => |split| {
+                    if (epsilonPush(seen, pending, &count, origin, split.left) or
+                        epsilonPush(seen, pending, &count, origin, split.right)) return true;
+                },
+                inline .save, .assertion, .native_assertion, .star => |value| {
+                    if (epsilonPush(seen, pending, &count, origin, value.next)) return true;
+                },
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+
+test "normalized same-atom repeats remove nullable partitions without changing bounds" {
+    const Case = struct { nested: []const u8, flat: []const u8 };
+    for ([_]Case{
+        .{ .nested = "(?:(?:[xyz]+)*)*", .flat = "[xyz]*" },
+        .{ .nested = "(?:(?:[xyz]+?)*?)*?", .flat = "[xyz]*?" },
+        .{ .nested = "(?:[xyz]*)+", .flat = "[xyz]*" },
+        .{ .nested = "(?:[xyz]*?)+?", .flat = "[xyz]*?" },
+        .{ .nested = "(?:(?:[xyz]+)+)+", .flat = "[xyz]+" },
+        .{ .nested = "(?:(?:[xyz]+?)+?)+?", .flat = "[xyz]+?" },
+        .{ .nested = "(?:(?:é+)*)*", .flat = "é*" },
+        .{ .nested = "(?:(?:é+?)*?)*?", .flat = "é*?" },
+    }) |case| {
+        for ([_]bool{ false, true }) |native| {
+            var nested = if (native) try regex.Regex.initBridged(gpa, .{ .source = case.nested }, .{}) else try regex.Regex.init(gpa, case.nested, .{});
+            defer nested.deinit();
+            var flat = if (native) try regex.Regex.initBridged(gpa, .{ .source = case.flat }, .{}) else try regex.Regex.init(gpa, case.flat, .{});
+            defer flat.deinit();
+            try std.testing.expectEqual(flat.program.instructions.len, nested.program.instructions.len);
+            try std.testing.expect(!try hasEpsilonCycle(nested.program));
+            if (!native and std.mem.eql(u8, case.flat, "[xyz]+")) try std.testing.expect(nested.program.simple_run != null);
+            var a = try regex.ReplaceWorkspace.init(gpa, nested.program, .{});
+            defer a.deinit();
+            var b = try regex.ReplaceWorkspace.init(gpa, flat.program, .{});
+            defer b.deinit();
+            for ([_][]const u8{ "", "x", "xyzxyz", "axyzzx", "éé", "\xffxy\x80z", "x\xc3", "\x80" }) |input| {
+                try std.testing.expectEqual(try flat.matches(gpa, input), try nested.matches(gpa, input));
+                for (0..input.len + 1) |from| {
+                    const expected = try b.find(input, from);
+                    const actual = try a.find(input, from);
+                    try std.testing.expectEqual(expected != null, actual != null);
+                    if (expected) |found| {
+                        try std.testing.expectEqual(found.start, actual.?.start);
+                        try std.testing.expectEqual(found.end, actual.?.end);
+                    }
+                }
+            }
+        }
+    }
+    // The native single-byte atom has the same proof even on invalid UTF-8.
+    const atom = regex.model.NativeAtom{ .byte_set = .{ 0, @as(u64, 7) << 56, 0, 0 } };
+    const source = "(?:(?:.)*)*";
+    const at = std.mem.indexOfScalar(u8, source, '.').?;
+    var raw = try regex.Regex.initBridged(gpa, .{ .source = source, .atoms = &.{.{ .start = at, .end = at + 1, .atom = atom }} }, .{});
+    defer raw.deinit();
+    var raw_flat = try regex.Regex.initBridged(gpa, .{ .source = ".*", .atoms = &.{.{ .start = 0, .end = 1, .atom = atom }} }, .{});
+    defer raw_flat.deinit();
+    try std.testing.expectEqual(raw_flat.program.instructions.len, raw.program.instructions.len);
+    try std.testing.expect(!try hasEpsilonCycle(raw.program));
+    try std.testing.expect(try raw.matches(gpa, "xyz"));
+    try std.testing.expect(!try raw.matches(gpa, "x\xff"));
+}
+
+test "normalized repeats preserve finite gaps mixed priorities captures and overlapping suffixes" {
+    // Every finite bound, minimum above one, or mixed greedy/lazy pair stays
+    // explicit. Their distinct endpoint order cannot be folded by this rule.
+    for ([_][]const u8{ "(?:x{2})*", "(?:x{2,3})*?", "(?:x{2,})*", "(?:x+){2}", "(?:x+?)*", "(?:x+)*?" }) |pattern| {
+        var value = try regex.Regex.initBridged(gpa, .{ .source = pattern }, .{});
+        defer value.deinit();
+        var flat = try regex.Regex.initBridged(gpa, .{ .source = "x*" }, .{});
+        defer flat.deinit();
+        try std.testing.expect(value.program.instructions.len > flat.program.instructions.len);
+    }
+    try expectMatches(gpa, "(?:x{2})*", &.{ "", "xx", "xxxx" }, &.{ "x", "xxx" }, .{});
+    try expectMatches(gpa, "(?:x{2,3})*?", &.{ "", "xx", "xxx", "xxxxx" }, &.{"x"}, .{});
+    try expectMatches(gpa, "(?:x+){2}", &.{ "xx", "xxx" }, &.{ "", "x" }, .{});
+    // Full span sequences were checked with ripgrep 16.
+    try expectFindSpans(gpa, "(?:(?:[xyz]+)*)*x", "xyzzx", &.{.{ 0, 5 }}, .{});
+    try expectFindSpans(gpa, "(?:(?:[xyz]+?)*?)*?x", "xyzzx", &.{ .{ 0, 1 }, .{ 1, 5 } }, .{});
+    try expectFindSpans(gpa, "(?:[xyz]+?)*x", "xyzzx", &.{.{ 0, 5 }}, .{});
+    try expectFindSpans(gpa, "(?:[xyz]+)*?x", "xyzzx", &.{ .{ 0, 1 }, .{ 1, 5 } }, .{});
+    try expectFindSpans(gpa, "(?:x{2})*x", "xxxx", &.{ .{ 0, 3 }, .{ 3, 4 } }, .{});
+    for ([_]bool{ false, true }) |native| {
+        const source = "(?:(?<run>[xyz]+)*)*";
+        var value = if (native) try regex.Regex.initBridged(gpa, .{ .source = source }, .{}) else try regex.Regex.init(gpa, source, .{});
+        defer value.deinit();
+        try std.testing.expectEqual(@as(u16, 1), value.program.capture_count);
+        try std.testing.expect(try hasEpsilonCycle(value.program));
+        var captures = try regex.Captures.init(gpa, value.program);
+        defer captures.deinit(gpa);
+        const found = (try value.find(gpa, "xyz", &captures)).?;
+        try std.testing.expectEqual(@as(usize, 3), found.end);
+        try std.testing.expectEqualStrings("xyz", captures.group("xyz", 1).?);
+    }
+}
+
+test "normalized lazy repeat zero-width plans describe search without changing full matches" {
+    for ([_]bool{ false, true }) |native| {
+        for ([_][]const u8{ "x*?", "(?:x+?)*?", "(?:(?:x+?)*?)*?", "(?<outer>(?<inner>x)*?)", "x*?|()", "x{0}" }) |source| {
+            var value = if (native) try regex.Regex.initBridged(gpa, .{ .source = source }, .{}) else try regex.Regex.init(gpa, source, .{});
+            defer value.deinit();
+            try std.testing.expect(value.program.zero_width != null);
+            const plan = value.program.zero_width.?;
+            for (plan.paths[0..plan.count]) |path| try std.testing.expectEqual(@as(u8, 0), path.assertion_count);
+            if (!std.mem.eql(u8, source, "x{0}")) {
+                try std.testing.expect(value.program.literal == null);
+                try std.testing.expect(try value.matches(gpa, "xxx"));
+            }
+            var captures = try regex.Captures.init(gpa, value.program);
+            defer captures.deinit(gpa);
+            const input = "xxx\xff";
+            for (0..input.len + 1) |from| {
+                const found = (try value.findFrom(gpa, input, from, &captures)).?;
+                try std.testing.expectEqual(from, found.start);
+                try std.testing.expectEqual(from, found.end);
+                if (std.mem.startsWith(u8, source, "(?<outer>")) {
+                    try std.testing.expectEqualStrings("", captures.group(input, 1).?);
+                    try std.testing.expect(captures.group(input, 2) == null);
+                }
+            }
+        }
+        for ([_][]const u8{ "x*?x", "x|x*?", "x*?x|()" }) |source| {
+            var value = if (native) try regex.Regex.initBridged(gpa, .{ .source = source }, .{}) else try regex.Regex.init(gpa, source, .{});
+            defer value.deinit();
+            try std.testing.expect(value.program.zero_width == null);
+            var captures = try regex.Captures.init(gpa, value.program);
+            defer captures.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 1), (try value.find(gpa, "x", &captures)).?.end);
+        }
+        var nonempty = if (native) try regex.Regex.initBridged(gpa, .{ .source = "(*NOTEMPTY)x*?" }, .{}) else try regex.Regex.init(gpa, "(*NOTEMPTY)x*?", .{});
+        defer nonempty.deinit();
+        try std.testing.expect(nonempty.program.zero_width != null and nonempty.program.notempty);
+        var captures = try regex.Captures.init(gpa, nonempty.program);
+        defer captures.deinit(gpa);
+        const nonempty_match = try nonempty.find(gpa, "xx", &captures);
+        try std.testing.expect(nonempty_match != null);
+        if (nonempty_match) |found| {
+            try std.testing.expectEqual(@as(usize, 0), found.start);
+            try std.testing.expectEqual(@as(usize, 1), found.end);
+        }
+        try std.testing.expect((try nonempty.findFrom(gpa, "xx", 2, &captures)) == null);
+    }
+    var empty = try regex.Regex.init(gpa, "(?:(?:)*)*", .{});
+    defer empty.deinit();
+    try std.testing.expect(empty.program.zero_width != null);
+    try std.testing.expect(try empty.matches(gpa, ""));
+    try std.testing.expect(!try empty.matches(gpa, "x"));
+}
+
+test "normalized zero-width plans honor Notempty and NotemptyAtStart with captures" {
+    const Case = struct { prefix: []const u8, input: []const u8, from: usize, span: ?[2]usize };
+    // PCRE2 C API reference: NOTEMPTY retries the same candidate's consuming
+    // choices. NOTEMPTY_ATSTART permits empty matches at later candidates.
+    for ([_]Case{
+        .{ .prefix = "(*NOTEMPTY)", .input = "xx", .from = 0, .span = .{ 0, 1 } },
+        .{ .prefix = "(*NOTEMPTY)", .input = "xx", .from = 1, .span = .{ 1, 2 } },
+        .{ .prefix = "(*NOTEMPTY)", .input = "xx", .from = 2, .span = null },
+        .{ .prefix = "(*NOTEMPTY)", .input = "yxx", .from = 0, .span = .{ 1, 2 } },
+        .{ .prefix = "(*NOTEMPTY_ATSTART)", .input = "xx", .from = 0, .span = .{ 0, 1 } },
+        .{ .prefix = "(*NOTEMPTY_ATSTART)", .input = "xx", .from = 1, .span = .{ 1, 2 } },
+        .{ .prefix = "(*NOTEMPTY_ATSTART)", .input = "xx", .from = 2, .span = null },
+        .{ .prefix = "(*NOTEMPTY_ATSTART)", .input = "yxx", .from = 0, .span = .{ 1, 1 } },
+        .{ .prefix = "(*NOTEMPTY_ATSTART)", .input = "yxx", .from = 1, .span = .{ 1, 2 } },
+        .{ .prefix = "(*NOTEMPTY_ATSTART)", .input = "yxx", .from = 2, .span = .{ 2, 3 } },
+        .{ .prefix = "(*NOTEMPTY_ATSTART)", .input = "yxx", .from = 3, .span = null },
+    }) |case| {
+        for ([_]bool{ false, true }) |captured| {
+            const source = try std.mem.concat(gpa, u8, &.{ case.prefix, if (captured) "(?<run>x*?)" else "x*?" });
+            defer gpa.free(source);
+            for ([_]bool{ false, true }) |native| {
+                var value = if (native) try regex.Regex.initBridged(gpa, .{ .source = source }, .{}) else try regex.Regex.init(gpa, source, .{});
+                defer value.deinit();
+                try std.testing.expect(value.program.zero_width != null);
+                var captures = try regex.Captures.init(gpa, value.program);
+                defer captures.deinit(gpa);
+                const found = try value.findFrom(gpa, case.input, case.from, &captures);
+                try std.testing.expectEqual(case.span != null, found != null);
+                if (case.span) |span| if (found) |match| {
+                    try std.testing.expectEqual(span[0], match.start);
+                    try std.testing.expectEqual(span[1], match.end);
+                    if (captured) try std.testing.expectEqualStrings(case.input[span[0]..span[1]], captures.group(case.input, 1).?);
+                };
+                // Serialization has no zero-width accelerator. The same
+                // result must hold when only instructions and flags remain.
+                const bytes = try value.program.serialize(gpa);
+                defer gpa.free(bytes);
+                var arena = std.heap.ArenaAllocator.init(gpa);
+                defer arena.deinit();
+                const restored = try regex.Program.deserialize(arena.allocator(), bytes);
+                try std.testing.expect(restored.zero_width == null);
+                var workspace = try regex.ReplaceWorkspace.init(gpa, restored, .{});
+                defer workspace.deinit();
+                const replayed = try workspace.find(case.input, case.from);
+                try std.testing.expectEqual(case.span != null, replayed != null);
+                if (case.span) |span| if (replayed) |match| {
+                    try std.testing.expectEqual(span[0], match.start);
+                    try std.testing.expectEqual(span[1], match.end);
+                    if (captured) try std.testing.expectEqualStrings(case.input[span[0]..span[1]], match.group(case.input, 1).?);
+                };
+            }
+        }
+    }
+}
+
+test "normalized native repeats count complete four MiB inputs with bounded closure work" {
+    const input = try gpa.alloc(u8, 4 * 1024 * 1024);
+    defer gpa.free(input);
+    for (input, 0..) |*byte, index| byte.* = "xyz"[index % 3];
+    for ([_]bool{ false, true }) |lazy| {
+        const source = if (lazy) "(?:(?:[xyz]+?)*?)*?" else "(?:(?:[xyz]+)*)*";
+        var value = try regex.Regex.initBridged(gpa, .{ .source = source }, .{ .max_execution_steps = 1 });
+        defer value.deinit();
+        try std.testing.expect(value.program.instructions.len <= 8);
+        try std.testing.expect(!try hasEpsilonCycle(value.program));
+        var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = 1 });
+        defer workspace.deinit();
+        var offset: usize = 0;
+        var count: usize = 0;
+        var closure_steps: usize = 0;
+        while (try workspace.find(input, offset)) |found| {
+            closure_steps += workspace.pike_workspace.?.stats.closure_steps;
+            try std.testing.expectEqual(offset, found.start);
+            try std.testing.expectEqual(if (lazy) offset else input.len, found.end);
+            count += 1;
+            if (found.start == input.len) break;
+            offset = if (found.end == found.start) found.start + 1 else found.end;
+        }
+        try std.testing.expectEqual(if (lazy) input.len + 1 else @as(usize, 2), count);
+        try std.testing.expect(closure_steps <= 8 * (input.len + 1));
+    }
+    try std.testing.expectError(error.RegexLimitExceeded, regex.Regex.init(gpa, "(?:(?:[xyz]+)*)*", .{ .max_instructions = 5 }));
+    try std.testing.expectError(error.RegexLimitExceeded, regex.Regex.init(gpa, "(?:(?:[xyz]+)*)*", .{ .max_nodes = 2 }));
+    try std.testing.expectError(error.RegexLimitExceeded, regex.Regex.initBridged(gpa, .{ .source = "(?:(?:[xyz]+)*)*" }, .{ .max_native_program_bytes = 1 }));
+}

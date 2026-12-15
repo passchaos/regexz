@@ -444,7 +444,9 @@ fn expectStickyFind(workspace: *regex.ReplaceWorkspace, input: []const u8, from:
 }
 
 test "extended nullable legal Pike fallback stays active across input offset and EOF changes" {
-    var value = try regex.Regex.init(gpa, "(?:(?:[xyz]+)*)*", .{});
+    // Acyclic captured star still exercises budget-driven sticky fallback;
+    // true epsilon cycles now select Pike before their first search.
+    var value = try regex.Regex.init(gpa, "([xyz]*)", .{});
     defer value.deinit();
     for ([_]usize{ 0, 1, 2 }) |budget| {
         var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = budget });
@@ -600,4 +602,306 @@ test "extended nullable sticky Pike activation follows successful allocation and
         }
     };
     try std.testing.checkAllAllocationFailures(gpa, Harness.run, .{});
+}
+
+test "extended nullable eager Pike selects captured epsilon cycles before default-budget search" {
+    var value = try regex.Regex.init(gpa, "(?:([xyz]+)*)*", .{});
+    defer value.deinit();
+    var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{});
+    defer workspace.deinit();
+    try std.testing.expect(!value.program.extended and !value.program.linear_bytes);
+    try std.testing.expect(workspace.pike_active and workspace.pike_workspace != null);
+    try std.testing.expectEqual(@as(usize, 0), workspace.steps);
+    try std.testing.expectEqual(@as(usize, 0), workspace.choices.capacity);
+    try std.testing.expectEqual(@as(usize, 0), workspace.trail.capacity);
+    try expectStickyFind(&workspace, "xyz", 0, .{ 0, 3 });
+    try std.testing.expectEqualStrings("xyz", "xyz"[workspace.slots[2]..workspace.slots[3]]);
+    try expectStickyFind(&workspace, "xyz", 3, .{ 3, 3 });
+    try std.testing.expectEqual(std.math.maxInt(usize), workspace.slots[2]);
+    try expectStickyFind(&workspace, "", 0, .{ 0, 0 });
+    try expectStickyFind(&workspace, "", 1, null);
+    var mutable = [_]u8{ 'x', 'y', 'z' };
+    try expectStickyFind(&workspace, &mutable, 0, .{ 0, 3 });
+    @memset(&mutable, 'A');
+    try expectStickyFind(&workspace, &mutable, 0, .{ 0, 0 });
+    try std.testing.expectEqual(std.math.maxInt(usize), workspace.slots[2]);
+    mutable = .{ 'x', 'x', 'A' };
+    try expectStickyFind(&workspace, &mutable, 1, .{ 1, 2 });
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, workspace.slots[2..4]);
+    try expectStickyFind(&workspace, &mutable, 3, .{ 3, 3 });
+    try expectStickyFind(&workspace, &mutable, 4, null);
+}
+
+test "extended nullable eager Pike reaches cycles after consumers and preserves capture priority" {
+    var prefixed = try regex.Regex.init(gpa, "q(?:([xyz]+)*)*", .{});
+    defer prefixed.deinit();
+    var prefix_workspace = try regex.ReplaceWorkspace.init(gpa, prefixed.program, .{});
+    defer prefix_workspace.deinit();
+    try std.testing.expect(prefix_workspace.pike_active);
+    try expectStickyFind(&prefix_workspace, "qxyz", 0, .{ 0, 4 });
+    try std.testing.expectEqualSlices(usize, &.{ 1, 4 }, prefix_workspace.slots[2..4]);
+    try expectStickyFind(&prefix_workspace, "qxyz", 1, null);
+    try expectStickyFind(&prefix_workspace, "xyz", 0, null);
+    for ([_][]const u8{ "(?:([xyz]+)*)*(x|xy)", "((?:[xyz]+)*)*", "(?:([xyz]+)*)*!" }) |pattern| {
+        var value = try regex.Regex.init(gpa, pattern, .{});
+        defer value.deinit();
+        var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{});
+        defer workspace.deinit();
+        try std.testing.expect(workspace.pike_active);
+        var reference = try @import("pike.zig").Workspace.init(gpa, value.program);
+        defer reference.deinit();
+        for ([_][]const u8{ "", "xy", "xxy", "Axxy", "xyz!", "xxA", "!" }) |input| {
+            for (0..input.len + 2) |from| {
+                const expected = try reference.find(value.program, input, from);
+                const actual = try workspace.find(input, from);
+                try std.testing.expectEqual(expected != null, actual != null);
+                if (expected) |match| {
+                    try std.testing.expectEqual(match.start, actual.?.start);
+                    try std.testing.expectEqual(match.end, actual.?.end);
+                    try std.testing.expectEqualSlices(usize, match.slots, actual.?.slots);
+                }
+                try std.testing.expectEqual(@as(usize, 0), workspace.steps);
+            }
+        }
+    }
+}
+
+test "extended nullable eager Pike preserves empty locks and strict engine flags" {
+    for ([_]bool{ false, true }) |at_start| {
+        const pattern = if (at_start) "(*NOTEMPTY_ATSTART)(?:([xyz]+)*)*" else "(*NOTEMPTY)(?:([xyz]+)*)*";
+        var value = try regex.Regex.init(gpa, pattern, .{});
+        defer value.deinit();
+        var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{});
+        defer workspace.deinit();
+        try std.testing.expect(workspace.pike_active);
+        try expectStickyFind(&workspace, "A", 0, if (at_start) .{ 1, 1 } else null);
+        try expectStickyFind(&workspace, "A", 1, null);
+        try expectStickyFind(&workspace, "xyz", 0, .{ 0, 3 });
+        try expectStickyFind(&workspace, "", 0, null);
+    }
+    var value = try regex.Regex.init(gpa, "(?:([xyz]+)*)*", .{});
+    defer value.deinit();
+    for ([_]bool{ false, true }) |longest| {
+        var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{
+            .max_execution_steps = 0,
+            .linear_fallback = longest,
+            .longest = longest,
+        });
+        defer workspace.deinit();
+        workspace.fast_kind = .none;
+        workspace.search_dfa_ineligible = true;
+        try std.testing.expect(!workspace.pike_active and workspace.pike_workspace == null);
+        try std.testing.expectError(error.RegexLimitExceeded, workspace.find("A", 0));
+    }
+    var extended = try regex.Regex.init(gpa, "(?=)(?:([xyz]+)*)*", .{});
+    defer extended.deinit();
+    var extended_workspace = try regex.ReplaceWorkspace.init(gpa, extended.program, .{ .max_execution_steps = 0 });
+    defer extended_workspace.deinit();
+    try std.testing.expect(!extended_workspace.pike_active);
+    try std.testing.expectError(error.RegexLimitExceeded, extended_workspace.find("A", 0));
+}
+
+test "extended nullable eager Pike ignores consumer and unreachable cycles and keeps fast-path allocations" {
+    var value = try regex.Regex.init(gpa, "a+", .{});
+    defer value.deinit();
+    var counted = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    {
+        var workspace = try regex.ReplaceWorkspace.init(counted.allocator(), value.program, .{});
+        defer workspace.deinit();
+        try std.testing.expect(workspace.fast_kind == .set_run);
+        try std.testing.expect(!workspace.pike_active and workspace.pike_workspace == null);
+        try std.testing.expectEqual(@as(usize, 1), counted.allocations);
+        try std.testing.expect(!counted.has_induced_failure);
+    }
+    try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    const consume_cycle = [_]regex.model.Instruction{
+        .{ .consume = .{ .set = .{ .ranges = &.{.{ .first = 'a', .last = 'a' }} }, .next = 0 } }, .accept,
+    };
+    const unreachable_cycle = [_]regex.model.Instruction{
+        .{ .literal_byte = .{ .value = 'a', .next = 1 } }, .accept,
+        .{ .split = .{ .left = 2, .right = 2 } },
+    };
+    for ([_][]const regex.model.Instruction{ &consume_cycle, &unreachable_cycle }) |instructions| {
+        var workspace = try regex.ReplaceWorkspace.init(gpa, .{ .instructions = instructions, .start = 0, .body = 0, .accept = 1 }, .{});
+        defer workspace.deinit();
+        try std.testing.expect(!workspace.pike_active and workspace.pike_workspace == null);
+    }
+    const dispatch_cycle = [_]regex.model.Instruction{
+        .accept, .{ .dispatch = .{ .table = 0 } }, .{ .save = .{ .slot = 0, .next = 1 } },
+    };
+    const dispatches = [_]regex.model.Dispatch{.{ .branches = &.{ 0, 2, 2, 2 } }};
+    var dispatch_workspace = try regex.ReplaceWorkspace.init(gpa, .{
+        .instructions = &dispatch_cycle,
+        .start = 1,
+        .body = 1,
+        .accept = 0,
+        .dispatches = &dispatches,
+    }, .{});
+    defer dispatch_workspace.deinit();
+    try std.testing.expect(dispatch_workspace.pike_active);
+    try expectStickyFind(&dispatch_workspace, "", 0, .{ 0, 0 });
+}
+
+test "extended nullable eager Pike excludes legacy byte paths and unsupported assertions" {
+    var raw = try regex.Regex.init(gpa, "(?:(\\C)*)*", .{});
+    defer raw.deinit();
+    var raw_workspace = try regex.ReplaceWorkspace.init(gpa, raw.program, .{});
+    defer raw_workspace.deinit();
+    try std.testing.expect(!raw_workspace.pike_active and raw_workspace.pike_workspace == null);
+    var value = try regex.Regex.init(gpa, "(?:([xyz]+)*)*", .{});
+    defer value.deinit();
+    const instructions = try gpa.dupe(regex.model.Instruction, value.program.instructions);
+    defer gpa.free(instructions);
+    var forged = value.program;
+    forged.instructions = instructions;
+    for ([_]bool{ false, true }) |high_literal| {
+        @memcpy(instructions, value.program.instructions);
+        for (instructions) |*instruction| {
+            if (instruction.* == .consume) {
+                if (high_literal) {
+                    const next = instruction.consume.next;
+                    instruction.* = .{ .literal_byte = .{ .value = 0x80, .next = next } };
+                } else instruction.consume.byte_mode = true;
+                break;
+            }
+        }
+        var workspace = try regex.ReplaceWorkspace.init(gpa, forged, .{});
+        defer workspace.deinit();
+        try std.testing.expect(!workspace.pike_active and workspace.pike_workspace == null);
+    }
+    var ucp = try regex.Regex.init(gpa, "(?:([xyz]+)*)*\\b", .{ .unicode_perl_classes = true });
+    defer ucp.deinit();
+    var legacy = ucp.program;
+    legacy.extended = false;
+    var legacy_workspace = try regex.ReplaceWorkspace.init(gpa, legacy, .{});
+    defer legacy_workspace.deinit();
+    try std.testing.expect(!legacy_workspace.pike_active and legacy_workspace.pike_workspace == null);
+}
+
+test "extended nullable eager Pike allocation failures clean graph scratch and initialized engine" {
+    var value = try regex.Regex.init(gpa, "(?:([xyz]+)*)*", .{});
+    defer value.deinit();
+    for ([_]usize{ 1, 2, 3 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, regex.ReplaceWorkspace.init(failing.allocator(), value.program, .{}));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    const Harness = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var expression = try regex.Regex.init(allocator, "(?:([xyz]+)*)*", .{});
+            defer expression.deinit();
+            var workspace = try regex.ReplaceWorkspace.init(allocator, expression.program, .{});
+            defer workspace.deinit();
+            try std.testing.expect(workspace.pike_active and workspace.pike_workspace != null);
+            try std.testing.expectEqual(@as(usize, 0), workspace.steps);
+            try std.testing.expect((try workspace.find("xyz", 0)) != null);
+            try std.testing.expect((try workspace.find("", 1)) == null);
+            try std.testing.expect((try workspace.find("A", 0)) != null);
+            try std.testing.expectEqual(@as(usize, 0), workspace.steps);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Harness.run, .{});
+}
+
+test "extended nullable empty locks retain same-start nonempty VM and native alternatives" {
+    const EmptyCase = struct { pattern: []const u8, input: []const u8, from: usize, span: ?[2]usize, groups: []const ?[]const u8 = &.{} };
+    for ([_]EmptyCase{
+        .{ .pattern = "(*NOTEMPTY)x*?", .input = "xx", .from = 0, .span = .{ 0, 1 } },
+        .{ .pattern = "(*NOTEMPTY)x*?", .input = "xx", .from = 1, .span = .{ 1, 2 } },
+        .{ .pattern = "(*NOTEMPTY)x*?", .input = "xx", .from = 2, .span = null },
+        .{ .pattern = "(*NOTEMPTY)x*", .input = "xx", .from = 0, .span = .{ 0, 2 } },
+        .{ .pattern = "(*NOTEMPTY)x*", .input = "xx", .from = 1, .span = .{ 1, 2 } },
+        .{ .pattern = "(*NOTEMPTY)(?:|x)", .input = "xx", .from = 0, .span = .{ 0, 1 } },
+        .{ .pattern = "(*NOTEMPTY)(|x)", .input = "xx", .from = 0, .span = .{ 0, 1 }, .groups = &.{"x"} },
+        .{ .pattern = "(*NOTEMPTY)(x*?)", .input = "xx", .from = 0, .span = .{ 0, 1 }, .groups = &.{"x"} },
+        .{ .pattern = "(*NOTEMPTY)(?:()|x)", .input = "xx", .from = 0, .span = .{ 0, 1 }, .groups = &.{null} },
+        .{ .pattern = "(*NOTEMPTY)(?:|x)", .input = "Ax", .from = 0, .span = .{ 1, 2 } },
+        .{ .pattern = "(*NOTEMPTY_ATSTART)x*?", .input = "Ax", .from = 0, .span = .{ 1, 1 } },
+        .{ .pattern = "(*NOTEMPTY_ATSTART)x*?", .input = "Ax", .from = 1, .span = .{ 1, 2 } },
+        .{ .pattern = "(*NOTEMPTY_ATSTART)x*?", .input = "Ax", .from = 2, .span = null },
+        .{ .pattern = "(*NOTEMPTY_ATSTART)x*?", .input = "AB", .from = 1, .span = .{ 2, 2 } },
+        .{ .pattern = "(*NOTEMPTY_ATSTART)(?:|x)", .input = "x", .from = 0, .span = .{ 0, 1 } },
+        .{ .pattern = "(*NOTEMPTY_ATSTART)(x*?)", .input = "Ax", .from = 0, .span = .{ 1, 1 }, .groups = &.{""} },
+        .{ .pattern = "(*NOTEMPTY_ATSTART)(x*?)", .input = "Ax", .from = 1, .span = .{ 1, 2 }, .groups = &.{"x"} },
+        .{ .pattern = "(*NOTEMPTY)x??", .input = "xx", .from = 0, .span = .{ 0, 1 } },
+        .{ .pattern = "(*NOTEMPTY)x*?", .input = "", .from = 0, .span = null },
+        .{ .pattern = "x*?", .input = "xx", .from = 2, .span = .{ 2, 2 } },
+    }) |case| {
+        for ([_]bool{ false, true }) |native| {
+            var value = if (native) try regex.Regex.initBridged(gpa, .{ .source = case.pattern }, .{}) else try regex.Regex.init(gpa, case.pattern, .{});
+            defer value.deinit();
+            var captures = try regex.Captures.init(gpa, value.program);
+            defer captures.deinit(gpa);
+            const found = try value.findFrom(gpa, case.input, case.from, &captures);
+            const span: ?[2]usize = if (found) |match| .{ match.start, match.end } else null;
+            try std.testing.expectEqual(case.span, span);
+            for (case.groups, 1..) |group, index| {
+                if (group) |text| try std.testing.expectEqualStrings(text, captures.group(case.input, index).?) else try std.testing.expect(captures.group(case.input, index) == null);
+            }
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const blob = try value.program.serialize(gpa);
+            defer gpa.free(blob);
+            const loaded = try regex.Program.deserialize(arena.allocator(), blob);
+            var workspace = try regex.ReplaceWorkspace.init(gpa, loaded, .{});
+            defer workspace.deinit();
+            const restored = try workspace.find(case.input, case.from);
+            const restored_span: ?[2]usize = if (restored) |match| .{ match.start, match.end } else null;
+            try std.testing.expectEqual(case.span, restored_span);
+            if (found) |match| try std.testing.expectEqualSlices(usize, match.slots, restored.?.slots);
+        }
+    }
+}
+
+test "extended nullable empty locks remain correct through eager and sticky Pike with original offsets" {
+    for ([_]bool{ false, true }) |at_start| {
+        const pattern = if (at_start) "(*NOTEMPTY_ATSTART)x*?" else "(*NOTEMPTY)x*?";
+        var value = try regex.Regex.init(gpa, pattern, .{});
+        defer value.deinit();
+        var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = 0 });
+        defer workspace.deinit();
+        const first = try workspace.find("Ax", 0);
+        try std.testing.expectEqual(@as(usize, 1), first.?.start);
+        try std.testing.expectEqual(@as(usize, if (at_start) 1 else 2), first.?.end);
+        try std.testing.expect(workspace.pike_active);
+        try expectStickyFind(&workspace, "Ax", 1, .{ 1, 2 });
+        try expectStickyFind(&workspace, "Ax", 2, null);
+        try expectStickyFind(&workspace, "", 0, null);
+    }
+    var cycle = try regex.Regex.init(gpa, "(*NOTEMPTY_ATSTART)(?:([xyz]+)*)*", .{});
+    defer cycle.deinit();
+    var eager = try regex.ReplaceWorkspace.init(gpa, cycle.program, .{});
+    defer eager.deinit();
+    try std.testing.expect(eager.pike_active);
+    try expectStickyFind(&eager, "Axx", 0, .{ 1, 3 });
+    try expectStickyFind(&eager, "Axx", 1, .{ 1, 3 });
+    try expectStickyFind(&eager, "A", 0, .{ 1, 1 });
+    try expectStickyFind(&eager, "A", 1, null);
+    try expectStickyFind(&eager, "", 0, null);
+}
+
+test "extended nullable empty-lock VM retries retain strict execution choice and trail limits" {
+    for ([_][]const u8{ "(*NOTEMPTY)x*?", "(*NOTEMPTY_ATSTART)x*?", "(*NOTEMPTY)(|x)" }) |pattern| {
+        var value = try regex.Regex.init(gpa, pattern, .{});
+        defer value.deinit();
+        for ([_]bool{ false, true }) |longest| {
+            var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{
+                .max_execution_steps = 0,
+                .linear_fallback = longest,
+                .longest = longest,
+            });
+            defer workspace.deinit();
+            try std.testing.expectError(error.RegexLimitExceeded, workspace.find("xx", 0));
+            try std.testing.expect(workspace.search_dfa_workspace == null and !workspace.pike_active);
+        }
+    }
+    var value = try regex.Regex.init(gpa, "(*NOTEMPTY)(|x)", .{});
+    defer value.deinit();
+    var trail = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_capture_trail = 0, .linear_fallback = false });
+    defer trail.deinit();
+    try std.testing.expectError(error.RegexLimitExceeded, trail.find("x", 0));
+    var choices = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_backtrack_choices = 0, .linear_fallback = false });
+    defer choices.deinit();
+    try std.testing.expectError(error.RegexLimitExceeded, choices.find("x", 0));
 }
