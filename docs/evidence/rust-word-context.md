@@ -23,3 +23,8 @@ zig build test-lib -Dtest-filter='extended word reverse' \
 ```
 
 Validation is on Linux with Zig 0.16.0. This record describes the affected VM and serialization paths; it does not claim a full platform runtime matrix.
+
+Validation log trailing blank lines are normalized for repository whitespace checks. Original raw log SHA256 values:
+
+- Debug: `000fde922e32474a8318774e60863219896afe4e04584849b5cf1491be8d2189`.
+- ReleaseFast: `5219fdabbd6a1f1b95fca09128abcdf1c40b93148fef51fd6f0361c3d264fe5e`.
