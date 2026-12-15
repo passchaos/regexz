@@ -426,3 +426,145 @@ test "native Pike runtime workspace rejects longest while legacy retains POSIX p
     const match = (try workspace.find("aa", 0)).?;
     try std.testing.expectEqual(@as(usize, 2), match.end);
 }
+
+fn asciiWhitespaceMask() [4]u64 {
+    var mask = [_]u64{0} ** 4;
+    for ([_]u8{ 9, 11, 12, 13, 32 }) |byte| mask[byte >> 6] |= @as(u64, 1) << @intCast(byte & 63);
+    return mask;
+}
+
+test "native Pike mandatory ASCII pairs reject complete four MiB absence before starting threads" {
+    const spans = [_]regex.AtomSpan{
+        .{ .start = 0, .end = 1, .atom = .{ .byte_set = asciiWhitespaceMask() } },
+        .{ .start = 1, .end = 2, .atom = .{ .byte_set = asciiWhitespaceMask() } },
+    };
+    var value = try regex.Regex.initBridged(std.testing.allocator, .{ .source = "..", .atoms = &spans }, .{});
+    defer value.deinit();
+    var fast = try pike.Workspace.init(std.testing.allocator, value.program);
+    defer fast.deinit();
+    try std.testing.expect(fast.ascii_pair != null);
+    var baseline = try pike.Workspace.init(std.testing.allocator, value.program);
+    const saved = baseline.ascii_pair;
+    baseline.ascii_pair = null;
+    defer {
+        baseline.ascii_pair = saved;
+        baseline.deinit();
+    }
+    const input = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(input);
+    @memset(input, 0xff);
+    var at: usize = 64;
+    while (at < input.len) : (at += 128) input[at] = ' ';
+    try std.testing.expect((try fast.find(value.program, input, 0)) == null);
+    try std.testing.expect((try baseline.find(value.program, input, 0)) == null);
+    try std.testing.expectEqual(input.len, fast.stats.byte_steps);
+    try std.testing.expectEqual(@as(usize, 0), fast.stats.start_threads);
+    try std.testing.expectEqual(@as(usize, 0), fast.stats.closure_steps);
+    try std.testing.expect(baseline.stats.start_threads > 0);
+    for ([_]u8{ 9, 11, 12, 13, 32 }) |first| {
+        for ([_]u8{ 9, 11, 12, 13, 32 }) |second| {
+            var bytes: [160]u8 = @splat(0xff);
+            bytes[127] = first;
+            bytes[128] = second;
+            const left = (try fast.find(value.program, &bytes, 0)).?;
+            const right = (try baseline.find(value.program, &bytes, 0)).?;
+            try std.testing.expectEqual(@as(usize, 127), left.start);
+            try std.testing.expectEqual(@as(usize, 129), left.end);
+            try std.testing.expectEqual(left.start, right.start);
+            try std.testing.expectEqual(left.end, right.end);
+        }
+    }
+}
+
+test "native Pike mandatory ASCII pairs retain every offset capture and vector tail" {
+    var value = try regex.Regex.initBridged(std.testing.allocator, .{ .source = "(a)(b)" }, .{});
+    defer value.deinit();
+    var fast = try regex.ReplaceWorkspace.init(std.testing.allocator, value.program, .{});
+    defer fast.deinit();
+    var baseline = try regex.ReplaceWorkspace.init(std.testing.allocator, value.program, .{});
+    const saved = baseline.pike_workspace.?.ascii_pair;
+    baseline.pike_workspace.?.ascii_pair = null;
+    defer {
+        baseline.pike_workspace.?.ascii_pair = saved;
+        baseline.deinit();
+    }
+    try std.testing.expect(fast.pike_workspace.?.ascii_pair != null);
+    for ([_]usize{ 0, 15, 16, 31, 32, 63, 64, 127, 128, 158 }) |at| {
+        var bytes: [160]u8 = @splat(0xff);
+        bytes[at] = 'a';
+        bytes[at + 1] = 'b';
+        for (0..bytes.len + 1) |from| {
+            const left = try fast.find(&bytes, from);
+            const right = try baseline.find(&bytes, from);
+            try std.testing.expectEqual(left == null, right == null);
+            if (left) |found| {
+                try std.testing.expectEqual(at, found.start);
+                try std.testing.expectEqual(at + 2, found.end);
+                try std.testing.expectEqualSlices(usize, found.slots, right.?.slots);
+                try std.testing.expectEqualStrings("a", found.group(&bytes, 1).?);
+                try std.testing.expectEqualStrings("b", found.group(&bytes, 2).?);
+            }
+        }
+    }
+    for ([_][]const u8{ "", "a", "ab", "éab", "\xffab\x80", "xab" }) |input| {
+        try std.testing.expectEqual(try baseline.fullMatch(input), try fast.fullMatch(input));
+        try std.testing.expectEqual(try baseline.partialMatch(input), try fast.partialMatch(input));
+    }
+}
+
+test "native Pike mandatory ASCII pairs preserve source and word predicates" {
+    const spans = [_]regex.AtomSpan{
+        .{ .start = 0, .end = 1, .atom = .{ .assertion = .{ .kind = .word_start_half_ascii } } },
+        .{ .start = 5, .end = 6, .atom = .{ .assertion = .{ .kind = .word_end_half_ascii } } },
+    };
+    var word = try regex.Regex.initBridged(std.testing.allocator, .{ .source = ".(ab).", .atoms = &spans }, .{});
+    defer word.deinit();
+    var workspace = try regex.ReplaceWorkspace.init(std.testing.allocator, word.program, .{});
+    defer workspace.deinit();
+    try std.testing.expect(workspace.pike_workspace.?.ascii_pair != null);
+    const found = (try workspace.find("xab! ab", 0)).?;
+    try std.testing.expectEqual(@as(usize, 5), found.start);
+    try std.testing.expectEqualStrings("ab", found.group("xab! ab", 1).?);
+    var anchored = try regex.Regex.initBridged(std.testing.allocator, .{ .source = "^ab$" }, .{});
+    defer anchored.deinit();
+    var anchored_workspace = try regex.ReplaceWorkspace.init(std.testing.allocator, anchored.program, .{});
+    defer anchored_workspace.deinit();
+    try std.testing.expect(anchored_workspace.pike_workspace.?.ascii_pair != null);
+    try std.testing.expect((try anchored_workspace.find("xab", 0)) == null);
+    try std.testing.expect((try anchored_workspace.find("abx", 0)) == null);
+    try std.testing.expect((try anchored_workspace.find("ab", 0)) != null);
+    for ([_][]const u8{ "a", "a?", "a|ab", "[a-z]+b", "猫a" }) |source| {
+        var rejected = try regex.Regex.initBridged(std.testing.allocator, .{ .source = source }, .{});
+        defer rejected.deinit();
+        var rejected_workspace = try pike.Workspace.init(std.testing.allocator, rejected.program);
+        defer rejected_workspace.deinit();
+        try std.testing.expect(rejected_workspace.ascii_pair == null);
+    }
+}
+
+test "native Pike mandatory ASCII pair allocation failures and repeated searches retain ownership" {
+    const Harness = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var value = try regex.Regex.initBridged(gpa, .{ .source = "(ab)" }, .{});
+            defer value.deinit();
+            var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{});
+            defer workspace.deinit();
+            try std.testing.expect(workspace.pike_workspace.?.ascii_pair != null);
+            const found = (try workspace.find("\xffab", 0)).?;
+            try std.testing.expectEqualStrings("ab", found.group("\xffab", 1).?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+    var value = try regex.Regex.initBridged(std.testing.allocator, .{ .source = "(ab)" }, .{});
+    defer value.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var workspace = try regex.ReplaceWorkspace.init(failing.allocator(), value.program, .{});
+    defer workspace.deinit();
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expect((try workspace.find("ab", 0)) != null);
+    try std.testing.expect((try workspace.find("\xffab", 1)) != null);
+    try std.testing.expect((try workspace.find("a", 0)) == null);
+    try std.testing.expect(try workspace.fullMatch("ab"));
+    try std.testing.expectEqual(regex.PartialResult.partial, try workspace.partialMatch("a"));
+    try std.testing.expect(!failing.has_induced_failure);
+}

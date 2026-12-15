@@ -55,6 +55,116 @@ pub const Stats = struct {
     max_closure_depth: usize = 0,
 };
 
+/// Optional search prefilter for two mandatory adjacent ASCII consumers.
+/// Assertions and captures keep their original Pike evaluation at candidates.
+const AsciiPair = struct {
+    first: prefilter.FirstFilter,
+    second: prefilter.FirstFilter,
+
+    const Consumer = struct { pc: usize, next: usize, first: model.FirstSet };
+
+    fn consumer(program: Program, entry: usize, remaining: *usize) ?Consumer {
+        var pc = entry;
+        while (remaining.* != 0 and pc < program.instructions.len) {
+            remaining.* -= 1;
+            switch (program.instructions[pc]) {
+                .save => |save| pc = save.next,
+                .native_assertion => |assertion| pc = assertion.next,
+                .assertion => |assertion| pc = assertion.next,
+                .consume => |consume| {
+                    if (!consume.byte_mode or !consume.set.ascii_only) return null;
+                    return .{ .pc = pc, .next = consume.next, .first = .{ .ascii = consume.set.ascii } };
+                },
+                .literal_byte => |literal| {
+                    if (literal.value >= 128) return null;
+                    var first = model.FirstSet{};
+                    first.ascii[literal.value >> 6] = @as(u64, 1) << @intCast(literal.value & 63);
+                    return .{ .pc = pc, .next = literal.next, .first = first };
+                },
+                // A split, loop, optional atom or unknown opcode cannot prove
+                // that both consumers occur on every matching path.
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    fn exact(filter: prefilter.FirstFilter) bool {
+        return !filter.first.nonascii and !filter.first.empty and
+            (filter.range_count != 0 or (!filter.too_many and filter.count != 0));
+    }
+
+    fn maskCost(filter: prefilter.FirstFilter) usize {
+        return if (filter.range_count != 0) 2 * @as(usize, filter.range_count) else filter.count;
+    }
+
+    fn plan(program: Program) ?AsciiPair {
+        if (!program.linear_bytes or program.first.empty) return null;
+        var remaining = program.instructions.len;
+        const first = consumer(program, program.body, &remaining) orelse return null;
+        const second = consumer(program, first.next, &remaining) orelse return null;
+        if (first.pc == second.pc) return null;
+        var result = AsciiPair{
+            .first = prefilter.FirstFilter.init(first.first),
+            .second = prefilter.FirstFilter.init(second.first),
+        };
+        if (!exact(result.first) or !exact(result.second)) return null;
+        if (comptime prefilter.wide_scan) {
+            // Small exact splat lists can cover twice as many lanes. Keep
+            // compact range masks when their comparison cost is lower.
+            if (!result.first.too_many and !result.second.too_many and
+                @as(usize, result.first.count) + result.second.count <=
+                    2 * (maskCost(result.first) + maskCost(result.second)))
+            {
+                result.first.range_count = 0;
+                result.second.range_count = 0;
+            }
+        }
+        return result;
+    }
+
+    fn indexOf(self: *const AsciiPair, input: []const u8, start: usize) ?usize {
+        if (start >= input.len) return null;
+        if (comptime prefilter.wide_scan) {
+            if (self.first.range_count == 0 and self.second.range_count == 0) return self.indexOfWide(input, start);
+        }
+        return self.indexOfNarrow(input, start);
+    }
+
+    noinline fn indexOfWide(self: *const AsciiPair, input: []const u8, start: usize) ?usize {
+        defer asm volatile ("vzeroupper" ::: .{ .memory = true });
+        var offset = start;
+        while (input.len - offset >= 33) : (offset += 32) {
+            const first: @Vector(32, u8) = input[offset..][0..32].*;
+            const second: @Vector(32, u8) = input[offset + 1 ..][0..32].*;
+            const mask = self.first.memberMask32(first) & self.second.memberMask32(second);
+            if (@reduce(.Or, mask)) {
+                const bits: u32 = @bitCast(mask);
+                return offset + @ctz(bits);
+            }
+        }
+        return self.indexOfNarrow(input, offset);
+    }
+
+    fn indexOfNarrow(self: *const AsciiPair, input: []const u8, start: usize) ?usize {
+        var offset = start;
+        while (input.len - offset >= 17) : (offset += 16) {
+            const first: @Vector(16, u8) = input[offset..][0..16].*;
+            const second: @Vector(16, u8) = input[offset + 1 ..][0..16].*;
+            const mask = self.first.memberMask(first) & self.second.memberMask(second);
+            if (@reduce(.Or, mask)) {
+                const bits: u16 = @bitCast(mask);
+                return offset + @ctz(bits);
+            }
+        }
+        while (input.len - offset >= 2) : (offset += 1) {
+            if (self.first.first.allowsByte(input[offset]) and
+                self.second.first.allowsByte(input[offset + 1])) return offset;
+        }
+        return null;
+    }
+};
+
 fn position(input: []const u8, offset: usize, newline_mode: model.Newline) struct { start: bool, end: bool, final_newline: bool, line_before: bool, line_after: bool, previous: ?u21, next: ?u21 } {
     return .{
         .start = offset == 0,
@@ -124,6 +234,7 @@ pub const Workspace = struct {
     native_mode: bool = false,
     partial: bool = false,
     closure_frames: []ClosureFrame = &.{},
+    ascii_pair: ?*AsciiPair = null,
 
     pub fn init(allocator: std.mem.Allocator, program: Program) std.mem.Allocator.Error!Workspace {
         const instructions = program.instructions.len;
@@ -167,6 +278,12 @@ pub const Workspace = struct {
                 try reset_trail.ensureTotalCapacity(allocator, resets);
             }
         }
+        var ascii_pair: ?*AsciiPair = null;
+        if (AsciiPair.plan(program)) |plan| {
+            const pair = try allocator.create(AsciiPair);
+            pair.* = plan;
+            ascii_pair = pair;
+        }
         return .{
             .allocator = allocator,
             .current = current,
@@ -180,6 +297,7 @@ pub const Workspace = struct {
             .first_filter = prefilter.FirstFilter.init(program.first),
             .reset_trail = reset_trail,
             .closure_frames = closure_frames,
+            .ascii_pair = ascii_pair,
         };
     }
 
@@ -192,6 +310,7 @@ pub const Workspace = struct {
         self.allocator.free(self.best_slots);
         self.allocator.free(self.seen);
         self.allocator.free(self.closure_frames);
+        if (self.ascii_pair) |pair| self.allocator.destroy(pair);
         self.reset_trail.deinit(self.allocator);
         self.* = undefined;
     }
@@ -630,7 +749,10 @@ pub const Workspace = struct {
             }
             self.epoch = current_epoch;
             if (mode == .search and recorded == null and current_count == 0 and !program.first.empty) {
-                const candidate = self.first_filter.indexOf(input, offset) orelse {
+                const candidate = (if (self.ascii_pair) |pair|
+                    pair.indexOf(input, offset)
+                else
+                    self.first_filter.indexOf(input, offset)) orelse {
                     self.stats.byte_steps +|= input.len - offset;
                     return null;
                 };
