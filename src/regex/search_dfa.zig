@@ -21,6 +21,7 @@
 //! prefilters skip impossible starts. On state-cache exhaustion the caller
 //! falls back to the interpreter.
 const std = @import("std");
+const builtin = @import("builtin");
 const model = @import("model.zig");
 const Program = @import("compile.zig").Program;
 const prefilter = @import("prefilter.zig");
@@ -94,12 +95,19 @@ const State = struct {
     entries: []const Entry,
     /// Minimum accept priority reachable without pending lookaheads.
     accept: u64 = no_priority,
+    /// Priorities only accumulate choice bits in eligible graphs. A lazy
+    /// accept is final once no carried entry can improve on its priority.
+    minimum_priority: u64 = no_priority,
     has_lookahead: bool = false,
     eof_accept: u64 = no_priority,
     eof_prepared: bool = false,
 };
 
+/// Deterministic test counters; production scans do not update them.
+pub const Stats = struct { rune_steps: usize = 0, rune_cache_hits: usize = 0, rune_computations: usize = 0 };
+
 pub const Workspace = struct {
+    stats: Stats = .{},
     allocator: std.mem.Allocator,
     program: Program,
     mode: Mode,
@@ -364,7 +372,7 @@ pub const Workspace = struct {
     }
 
     fn eligibility(program: Program) ?Mode {
-        if (program.extended) return null;
+        if (program.extended or program.linear_bytes) return null;
         if (program.instructions.len == 0 or program.instructions.len > 2048) return null;
         var choices: usize = 0;
         var complex: usize = 0;
@@ -685,11 +693,13 @@ pub const Workspace = struct {
         std.mem.sort(Entry, entries, {}, entryLess);
         var count: usize = 0;
         var accept: u64 = no_priority;
+        var minimum_priority: u64 = no_priority;
         var has_lookahead = false;
         for (entries) |entry| {
             if (count != 0 and entries[count - 1].key == entry.key) continue;
             entries[count] = entry;
             count += 1;
+            minimum_priority = @min(minimum_priority, entry.priority);
             switch (self.program.instructions[entryPc(entry)]) {
                 .accept => accept = @min(accept, entry.priority),
                 .lookahead => has_lookahead = true,
@@ -705,6 +715,7 @@ pub const Workspace = struct {
         try self.states.append(self.allocator, .{
             .entries = owned,
             .accept = accept,
+            .minimum_priority = minimum_priority,
             .has_lookahead = has_lookahead,
         });
         switch (self.mode) {
@@ -744,6 +755,7 @@ pub const Workspace = struct {
 
     /// Compute a rune transition without consulting or filling any cache.
     fn compute(self: *Workspace, state_id: u32, rune: u21) Error!Prepared {
+        if (builtin.is_test) self.stats.rune_computations += 1;
         self.nextEpoch();
         self.work.clearRetainingCapacity();
         for (self.states.items[state_id].entries) |entry| try self.pushNode(entryPc(entry), entryState(entry), entry.priority);
@@ -865,6 +877,11 @@ pub const Workspace = struct {
         }
     }
 
+    fn lazyAcceptFinal(self: *const Workspace, next: u32, best_end: ?usize, best_priority: u64) bool {
+        return self.lazy_first and best_end != null and
+            (next == dead_state or self.states.items[next].minimum_priority >= best_priority);
+    }
+
     fn anchoredByte(self: *Workspace, input: []const u8, start: usize) Error!Scan {
         var state = try self.startState();
         var offset = start;
@@ -919,6 +936,7 @@ pub const Workspace = struct {
         var best_end: ?usize = null;
         var best_priority: u64 = no_priority;
         while (true) {
+            if (builtin.is_test) self.stats.rune_steps += 1;
             if (offset >= input.len) {
                 const accept = try self.prepareEof(state);
                 recordMatch(&best_end, &best_priority, offset, accept, self.lazy_first);
@@ -929,14 +947,11 @@ pub const Workspace = struct {
                 const index = @as(usize, state) * 128 + byte;
                 const cached = self.ascii_table.items[index];
                 if (cached != 0) {
+                    if (builtin.is_test) self.stats.rune_cache_hits += 1;
                     const accept = self.accept_table.items[index];
-                    if (accept != no_priority) {
-                        if (best_end == null or accept < best_priority) {
-                            best_end = offset;
-                            best_priority = accept;
-                        } else if (accept == best_priority) best_end = offset;
-                    }
+                    recordMatch(&best_end, &best_priority, offset, accept, self.lazy_first);
                     state = if (cached == dead_state) dead_state else cached - 1;
+                    if (self.lazyAcceptFinal(state, best_end, best_priority)) return .{ .end = best_end, .extent = offset };
                     if (state == dead_state) break;
                     offset += 1;
                     continue;
@@ -945,6 +960,7 @@ pub const Workspace = struct {
                 self.ascii_table.items[index] = if (prepared.next == dead_state) dead_state else prepared.next + 1;
                 self.accept_table.items[index] = prepared.accept;
                 recordMatch(&best_end, &best_priority, offset, prepared.accept, self.lazy_first);
+                if (self.lazyAcceptFinal(prepared.next, best_end, best_priority)) return .{ .end = best_end, .extent = offset };
                 if (prepared.next == dead_state) break;
                 state = prepared.next;
                 offset += 1;
@@ -970,6 +986,7 @@ pub const Workspace = struct {
             const front = &self.state_cache.items[front_index];
             var prepared: Prepared = undefined;
             if (front.key == key) {
+                if (builtin.is_test) self.stats.rune_cache_hits += 1;
                 prepared = .{ .next = front.next, .accept = front.accept };
             } else {
                 if (self.unicode_cache.len == 0) {
@@ -977,6 +994,7 @@ pub const Workspace = struct {
                 }
                 const entry = &self.unicode_cache[unicodeSlot(key)];
                 if (entry.key == key) {
+                    if (builtin.is_test) self.stats.rune_cache_hits += 1;
                     prepared = .{ .next = entry.next, .accept = entry.accept };
                 } else {
                     const rune = runeAt(input, offset) orelse {
@@ -1002,6 +1020,7 @@ pub const Workspace = struct {
                 };
             }
             recordMatch(&best_end, &best_priority, offset, prepared.accept, self.lazy_first);
+            if (self.lazyAcceptFinal(prepared.next, best_end, best_priority)) return .{ .end = best_end, .extent = offset };
             if (prepared.next == dead_state) break;
             state = prepared.next;
             offset += length;

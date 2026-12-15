@@ -11,6 +11,7 @@ const shapes = @import("shapes.zig");
 const utf8_run_mod = @import("utf8_run.zig");
 const deferred_utf8 = @import("deferred_utf8_run.zig");
 const rune_cache = @import("rune_cache.zig");
+const pike = @import("pike.zig");
 pub const Stats = struct { input_bytes: usize = 0, states_visited: usize = 0 };
 pub const PartialResult = model.PartialResult;
 const Position = struct {
@@ -139,6 +140,7 @@ pub const Workspace = struct {
     stats: Stats = .{},
     budget: ?budget_mod.Budget = null,
     partial: bool = false,
+    native_pike: ?pike.Workspace = null,
     dfa: ?Dfa = null,
     dfa_calls: usize = 0,
     dfa_failed: bool = false,
@@ -160,6 +162,12 @@ pub const Workspace = struct {
 
     const Utf8Loop = struct { run: deferred_utf8.CompactRun, separator: u8 };
     pub fn init(allocator: std.mem.Allocator, program: Program) std.mem.Allocator.Error!Workspace {
+        if (program.linear_bytes) return .{
+            .allocator = allocator,
+            .storage = &.{},
+            .seen = &.{},
+            .native_pike = try pike.Workspace.init(allocator, program),
+        };
         if (program.literal != null) return .{ .allocator = allocator, .storage = &.{}, .seen = &.{} };
         const count = program.instructions.len;
         const buffers = try allocator.alloc(u32, count * 11);
@@ -194,6 +202,7 @@ pub const Workspace = struct {
         return workspace;
     }
     pub fn deinit(self: *Workspace) void {
+        if (self.native_pike) |*workspace| workspace.deinit();
         if (self.utf8_run) |*run| run.deinit(self.allocator);
         if (self.utf8_loop) |*loop| loop.run.deinit(self.allocator);
         if (self.dfa) |*dfa| dfa.deinit();
@@ -567,6 +576,12 @@ pub const Workspace = struct {
     }
     fn matchesUnchecked(self: *Workspace, program: *const Program, input: []const u8) bool {
         self.stats = .{ .input_bytes = input.len };
+        if (program.linear_bytes) {
+            const matched = self.native_pike.?.fullMatch(program.*, input) catch unreachable;
+            const work = self.native_pike.?.stats;
+            self.stats.states_visited = work.closure_steps +| work.thread_steps;
+            return matched;
+        }
         if (program.literal) |literal| return std.mem.eql(u8, literal, input);
         if (self.simple_set) {
             if (input.len == 0) return false;
@@ -639,18 +654,39 @@ pub const Workspace = struct {
     }
 
     pub fn matchesWithBudget(self: *Workspace, program: Program, input: []const u8, budget: budget_mod.Budget) budget_mod.Error!bool {
+        if (program.linear_bytes) {
+            const native = &self.native_pike.?;
+            defer {
+                const work = native.stats;
+                self.stats = .{ .input_bytes = input.len, .states_visited = work.closure_steps +| work.thread_steps };
+            }
+            return native.fullMatchWithBudget(program, input, budget) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Timeout => return error.Timeout,
+                // Workspace.init allocated every native execution buffer.
+                // These are the same storage invariants as the bool API.
+                else => unreachable,
+            };
+        }
         if (!try self.execute(&program, input, budget)) return false;
         return !(input.len == 0 and (program.notempty or program.notempty_atstart));
     }
     /// Force the Thompson NFA path, bypassing the lazy DFA. Useful for
     /// differential tests and for callers that want deterministic work.
     pub fn matchesNfa(self: *Workspace, program: Program, input: []const u8) bool {
+        if (program.linear_bytes) return self.matchesBorrowed(&program, input);
         if (!(self.execute(&program, input, null) catch unreachable)) return false;
         return !(input.len == 0 and (program.notempty or program.notempty_atstart));
     }
     /// Full-match partiality: `full` when the input matches, `partial` when
     /// it is a proper prefix of some match, `none` otherwise.
     pub fn partialMatch(self: *Workspace, program: Program, input: []const u8) PartialResult {
+        if (program.linear_bytes) {
+            const result = self.native_pike.?.partialMatch(program, input) catch unreachable;
+            const work = self.native_pike.?.stats;
+            self.stats = .{ .input_bytes = input.len, .states_visited = work.closure_steps +| work.thread_steps };
+            return result;
+        }
         if (self.simple_set) {
             const table = &self.simple_table;
             for (input) |byte| if (!table[byte]) return .none;

@@ -10,6 +10,7 @@ const required_literals = @import("required_literals.zig");
 const start_literals_mod = @import("start_literals.zig");
 const fast_branch_mod = @import("fast_branch.zig");
 const zero_width_mod = @import("zero_width.zig");
+const byte_compile = @import("byte_compile.zig");
 
 pub const BoundedElement = struct {
     kind: enum { run, optional_group } = .run,
@@ -101,6 +102,9 @@ pub const ChainLoopShape = struct {
 pub const Program = struct {
     instructions: []const model.Instruction,
     start: usize,
+    /// Every consumer advances by one byte. Selected only by an explicit
+    /// bridge; legacy parsers and serialized v4/v5 programs default false.
+    linear_bytes: bool = false,
     /// Entry point after the initial `save` slot-0 instruction. Search
     /// engines that pre-set slot 0 can start here and skip one dispatch.
     body: usize = 0,
@@ -284,6 +288,7 @@ const alternation_dispatch = false;
 const Builder = struct {
     allocator: std.mem.Allocator,
     limits: model.Limits,
+    linear_bytes: bool = false,
     instructions: std.ArrayList(model.Instruction) = .empty,
     sub_accept: usize = 0,
     ret: usize = 0,
@@ -542,6 +547,29 @@ const Builder = struct {
                 } });
             },
             .byte => self.emit(.{ .byte = continuation }),
+            .native => |atom| blk: {
+                if (!self.linear_bytes) return error.UnsupportedRegexFeature;
+                break :blk switch (atom) {
+                    .assertion => |value_native| self.emit(.{ .native_assertion = .{ .value = value_native, .next = continuation } }),
+                    .byte_set => |mask| bytes: {
+                        var ranges: std.ArrayList(model.Range) = .empty;
+                        defer ranges.deinit(self.allocator);
+                        var byte: usize = 0;
+                        while (byte < 256) {
+                            if (mask[byte >> 6] & (@as(u64, 1) << @intCast(byte & 63)) == 0) {
+                                byte += 1;
+                                continue;
+                            }
+                            const first_byte = byte;
+                            byte += 1;
+                            while (byte < 256 and mask[byte >> 6] & (@as(u64, 1) << @intCast(byte & 63)) != 0) byte += 1;
+                            try ranges.append(self.allocator, .{ .first = @intCast(first_byte), .last = @intCast(byte - 1) });
+                        }
+                        const set = try classes.normalize(self.allocator, ranges.items, false, .none, self.limits.max_ranges);
+                        break :bytes self.emit(.{ .consume = .{ .set = set, .next = continuation, .byte_mode = true } });
+                    },
+                };
+            },
             .string_property => |property| self.emit(.{ .string_property = .{ .property = property, .next = continuation } }),
             .set => |set| blk: {
                 if (set.ranges.len == 1 and set.ranges[0].first == set.ranges[0].last) {
@@ -2537,7 +2565,7 @@ fn terminalFirst(instruction: model.Instruction) model.FirstSet {
         .byte, .grapheme, .string_property => .{ .ascii = .{ ~@as(u64, 0), ~@as(u64, 0) }, .nonascii = true },
         .accept, .sub_accept, .accept_verb => .{ .empty = true },
         .fail => .{},
-        .split, .save, .restore_pos, .assertion, .lookahead, .reset_start, .prune, .skip, .commit, .then, .mark, .callout, .auto_callout, .reset_captures, .dispatch, .lookaround, .conditional, .conditional_assert, .conditional_recursion, .lookbehind_non_atomic, .lookbehind_next, .lookbehind_accept, .script_run_check, .scan_substring => .{},
+        .split, .save, .restore_pos, .assertion, .native_assertion, .lookahead, .reset_start, .prune, .skip, .commit, .then, .mark, .callout, .auto_callout, .reset_captures, .dispatch, .lookaround, .conditional, .conditional_assert, .conditional_recursion, .lookbehind_non_atomic, .lookbehind_next, .lookbehind_accept, .script_run_check, .scan_substring => .{},
         .backref, .atomic, .call, .ret => conservative_first,
     };
 }
@@ -2569,6 +2597,7 @@ fn computeFirstSets(allocator: std.mem.Allocator, instructions: []const model.In
             .script_run_check => |check| try edges.append(allocator, .{ .from = from, .to = @intCast(check.next) }),
             .scan_substring => |scan| try edges.append(allocator, .{ .from = from, .to = @intCast(scan.next) }),
             .assertion => |assertion| try edges.append(allocator, .{ .from = from, .to = @intCast(assertion.next) }),
+            .native_assertion => |assertion| try edges.append(allocator, .{ .from = from, .to = @intCast(assertion.next) }),
             .lookahead => |look| try edges.append(allocator, .{ .from = from, .to = @intCast(look.next) }),
             .star => |star| try edges.append(allocator, .{ .from = from, .to = @intCast(star.next) }),
             .reset_start => |next| try edges.append(allocator, .{ .from = from, .to = @intCast(next) }),
@@ -2664,6 +2693,7 @@ fn annotateSplits(instructions: []model.Instruction, first: []const model.FirstS
 
 pub fn compile(allocator: std.mem.Allocator, parsed: model.ParseResult, limits: model.Limits) model.Error!Program {
     const extended = parsed.extended or limits.auto_callout;
+    if (parsed.linear_bytes and (extended or limits.longest)) return error.UnsupportedRegexFeature;
     const group_count = parsed.group_nodes.len;
     const group_starts = try allocator.alloc(usize, group_count);
     defer allocator.free(group_starts);
@@ -2674,12 +2704,13 @@ pub fn compile(allocator: std.mem.Allocator, parsed: model.ParseResult, limits: 
     var builder = Builder{
         .allocator = allocator,
         .limits = limits,
+        .linear_bytes = parsed.linear_bytes,
         .group_nodes = parsed.group_nodes,
         .group_starts = group_starts,
         .group_compiled = group_compiled,
-        .specialize_loops = !extended,
+        .specialize_loops = !extended and !parsed.linear_bytes,
         .guard_nullable_loops = extended,
-        .capture_reset = limits.capture_reset,
+        .capture_reset = limits.capture_reset and !parsed.linear_bytes,
         .auto_callout = limits.auto_callout,
         .capture_count = parsed.capture_count,
     };
@@ -2693,6 +2724,28 @@ pub fn compile(allocator: std.mem.Allocator, parsed: model.ParseResult, limits: 
     const match_end = try builder.emit(.{ .save = .{ .slot = 1, .next = accept } });
     const body = try builder.node(parsed.root, match_end);
     const start = try builder.emit(.{ .save = .{ .slot = 0, .next = body } });
+
+    if (parsed.linear_bytes) {
+        // Semantic line rules were applied before compiling. Do not attach
+        // legacy rune/shape accelerators to the expanded byte graph. The
+        // lowerer computes a safe first-byte summary for its final body.
+        const instructions = try builder.instructions.toOwnedSlice(allocator);
+        errdefer allocator.free(instructions);
+        return byte_compile.lower(allocator, .{
+            .instructions = instructions,
+            .start = start,
+            .body = body,
+            .accept = accept,
+            .capture_count = parsed.capture_count,
+            .linear_bytes = true,
+            .group_names = parsed.group_names,
+            .newline = parsed.newline,
+            .notempty = parsed.notempty,
+            .notempty_atstart = parsed.notempty_atstart,
+            .no_start_opt = parsed.no_start_opt,
+            .ucp_word = null,
+        }, limits);
+    }
 
     // Compile referenced subroutine bodies. New calls discovered while
     // compiling a body are appended to `pending_calls` and processed here.

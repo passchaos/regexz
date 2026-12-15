@@ -41,6 +41,8 @@ cross-process caches and build-time codegen.
 | File | Responsibility |
 | --- | --- |
 | `parse.zig` | Pattern grammar (PCRE2-compatible subset plus extended constructs), inline flags, verbs, callouts. Produces the `model.Node` AST. |
+| `source_bridge.zig` | Explicit typed source spans, semantic class normalization and line/byte bans before native compilation. |
+| `native_types.zig`, `native_assertions.zig` | Typed Rust word halves/boundaries and parameterized line/text assertions on original input bytes. |
 | `escape.zig` | Escape decoding, `\N{NAME}` named characters, algorithmic names. |
 | `classes.zig` | Class canonicalization: merge/sort ranges, negation, simple case folding (including Turkish), ASCII Perl/POSIX classes. |
 | `unicode.zig` | Generated Unicode 17 tables: scripts, binary properties, case-fold peers, grapheme/word/sentence segmentation data. |
@@ -63,6 +65,7 @@ anything it cannot prove.
 | File | Responsibility |
 | --- | --- |
 | `compile.zig` | Thompson construction. Emits instructions, first-byte summaries, required/start literals, dispatch tables, literal fast paths, and the extended flag. |
+| `byte_compile.zig` | Expands Unicode consumers through the existing UTF-8 automaton into native byte instructions while preserving continuation indices. |
 | `width.zig` | Conservative final-instruction maximum byte widths for cached finite lookbehind windows; unknown and side-effect paths retain full scans. |
 | `serialize.zig` | Versioned `Program` serialization; rejects incompatible versions and out-of-range data. |
 
@@ -75,7 +78,7 @@ anything it cannot prove.
 | `search_cache.zig` | Rune-search Unicode caches: workspaces borrow shared empty front rows until a non-ASCII cache miss; a cold initializer atomically replaces them with owned front rows and a 96 KiB global cache. ASCII searches retain no owned Unicode cache storage. |
 | `search_graph.zig` | One temporary DFS allocation for search-DFA priority assignment and eligibility analysis. Byte visit epochs preserve walk order and reuse storage; the buffer is released before execution tables are built. |
 | `search_dfa.zig` | Leftmost-first search DFA with priority-annotated accepts. Two constructions: rune-level (lookaheads, tokenizers) and byte-level (UTF-8 automata for non-ASCII sets, `\C`). Includes the per-state rune-transition front cache. |
-| `pike.zig` | Capture-aware Pike VM; the linear-time fallback when the backtracking budget is exhausted. |
+| `pike.zig` | Capture-aware Pike VM; ordinary linear fallback and direct execution of native byte programs with explicit closure frames. |
 | `capture_run.zig` | Recognizes `set+` programs with fixed capture saves when the workspace is initialized. ASCII scans use byte tables; Unicode scans decode rejected candidates once and prepare selective lead-byte filters after repeated misses, reusing the workspace's first filter. Both retain literal prefixes, write slots without DFA construction or capture trails and retain strict replay budgets. |
 | `utf8_prefix.zig` | Derives up to four compact ASCII/UTF-8 leading-byte ranges from a materialized set. Wide or fragmented sets keep the original first-rune filter; exact decoding and rune membership remain in the consuming scanner. |
 | `capture_replay.zig` | Replays DFA-winning capture bounds through saves, literals and forced greedy runs. A workspace plan proves every mandatory continuation disjoint once on first capture replay, walking past saves and nullable greedy runs. Overlapping mandatory consumers and unsupported continuations retain interpreter replay. Capture slots and execution counters remain borrowed from the search workspace. |
@@ -109,6 +112,11 @@ Supported syntax is a deliberate subset (see the file header).
 ## Engine selection
 
 `Regex`/`ReplaceWorkspace` pick a path in this order (first match wins):
+
+An explicitly compiled `Program.linear_bytes` uses Pike directly. It keeps
+ordered capture threads, advances every consumer by one byte, and avoids
+legacy rune accelerators and backtracking budgets. Ordinary programs follow
+the automatic selection below.
 
 1. **Literal** — the whole pattern is one literal: `memcmp`.
 2. **`set+` run** — `shapes.setRun`; ASCII sets scan a byte table, non-ASCII

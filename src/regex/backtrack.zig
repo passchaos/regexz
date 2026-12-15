@@ -599,6 +599,10 @@ pub const Workspace = struct {
             self.steps += 1;
             if (self.steps > self.limits.max_execution_steps) return error.RegexLimitExceeded;
             switch (self.program.instructions[pc]) {
+                // Typed assertions belong to the explicit linear-byte path.
+                // Keep malformed or manually mixed legacy programs outside
+                // the backtracking VM instead of interpreting new semantics.
+                .native_assertion => return error.UnsupportedRegexFeature,
                 .accept => switch (stop) {
                     .full => if (pos == self.subject_end) return pos,
                     .find => {

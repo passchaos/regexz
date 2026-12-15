@@ -1,5 +1,6 @@
 const std = @import("std");
 const regex = @import("../root.zig");
+const search_dfa = @import("search_dfa.zig");
 const gpa = std.testing.allocator;
 
 fn expectMatches(allocator: std.mem.Allocator, pattern: []const u8, yes: []const []const u8, no: []const []const u8, limits: regex.Limits) !void {
@@ -1079,4 +1080,115 @@ test "rune-mode DFA stops at invalid UTF-8" {
     try expectFindSpans(allocator, "[a-z]+", "abc\xFF", &.{.{ 0, 3 }}, .{});
     try expectFindSpans(allocator, "(?=a)a+", "a\xE4", &.{.{ 0, 1 }}, .{});
     try expectFindSpans(allocator, "a+", "\xE4a", &.{.{ 1, 2 }}, .{});
+}
+
+test "rune search DFA cold and warm lazy accepts retain branch priority" {
+    const Case = struct { pattern: []const u8, input: []const u8, spans: []const [2]usize };
+    // These complete span sequences were checked with ripgrep 16.
+    for ([_]Case{
+        .{ .pattern = "[xyz]+?", .input = "xyzxyz", .spans = &.{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 4 }, .{ 4, 5 }, .{ 5, 6 } } },
+        .{ .pattern = "(?:(?:[xyz]+?)+?)+?", .input = "xyzxyz", .spans = &.{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 4 }, .{ 4, 5 }, .{ 5, 6 } } },
+        .{ .pattern = "abc|[ab]+?", .input = "abcabx", .spans = &.{ .{ 0, 3 }, .{ 3, 4 }, .{ 4, 5 } } },
+        .{ .pattern = "ab|a+?", .input = "abaaaa", .spans = &.{ .{ 0, 2 }, .{ 2, 3 }, .{ 3, 4 }, .{ 4, 5 }, .{ 5, 6 } } },
+        .{ .pattern = "a{1,3}|a+?", .input = "aaaa", .spans = &.{ .{ 0, 3 }, .{ 3, 4 } } },
+        .{ .pattern = "a(?:bc|b)|a+?", .input = "abcaaaa", .spans = &.{ .{ 0, 3 }, .{ 3, 4 }, .{ 4, 5 }, .{ 5, 6 }, .{ 6, 7 } } },
+        .{ .pattern = "a+|a+?", .input = "aaaa", .spans = &.{.{ 0, 4 }} },
+        .{ .pattern = "(é+?|λ+?|σ+?|猫+?|犬+?|馬+?|牛+?|鳥+?|魚+?|虫+?)", .input = "ééλσ猫", .spans = &.{ .{ 0, 2 }, .{ 2, 4 }, .{ 4, 6 }, .{ 6, 8 }, .{ 8, 11 } } },
+    }) |case| {
+        var value = try regex.Regex.init(gpa, case.pattern, .{});
+        defer value.deinit();
+        var warm = (try search_dfa.Workspace.init(gpa, value.program)).?;
+        defer warm.deinit();
+        try std.testing.expect(warm.mode == .rune);
+        for (0..3) |_| {
+            var offset: usize = 0;
+            var count: usize = 0;
+            while (try warm.find(case.input, offset)) |found| {
+                try std.testing.expect(count < case.spans.len);
+                try std.testing.expectEqual(case.spans[count][0], found.start);
+                try std.testing.expectEqual(case.spans[count][1], found.end);
+                var cold = (try search_dfa.Workspace.init(gpa, value.program)).?;
+                defer cold.deinit();
+                const same = (try cold.find(case.input, offset)).?;
+                try std.testing.expectEqual(found, same);
+                count += 1;
+                offset = found.end;
+            }
+            try std.testing.expectEqual(case.spans.len, count);
+        }
+        try std.testing.expect(warm.stats.rune_cache_hits != 0);
+    }
+}
+
+test "rune search DFA cached lazy bounds replay identical captures" {
+    for ([_][]const u8{
+        "(?<run>[xyz]+?)", "(?<run>abc|[ab]+?)", "(?<run>a{1,3}|a+?)",
+        "(?<run>[é]+?)(?!x)",
+        "(?<run>[é]+?)(?=é)",
+    }) |pattern| {
+        var value = try regex.Regex.init(gpa, pattern, .{});
+        defer value.deinit();
+        var actual = try regex.ReplaceWorkspace.init(gpa, value.program, .{});
+        defer actual.deinit();
+        var reference = try regex.ReplaceWorkspace.init(gpa, value.program, .{});
+        defer reference.deinit();
+        reference.search_dfa_ineligible = true;
+        var warm = (try search_dfa.Workspace.init(gpa, value.program)).?;
+        defer warm.deinit();
+        try std.testing.expect(warm.mode == .rune and warm.lazy_first);
+        for ([_][]const u8{ "xyzxyz", "abcabxaaaa", "ééxéé", "éé\xffé", "éé\xe7\x8c", "" }) |input| {
+            for (0..3) |_| for (0..input.len + 1) |from| {
+                const expected = try reference.find(input, from);
+                const replayed = try actual.find(input, from);
+                const bounds = try warm.find(input, from);
+                try std.testing.expectEqual(expected != null, replayed != null);
+                try std.testing.expectEqual(expected != null, bounds != null);
+                if (expected) |found| {
+                    try std.testing.expectEqual(found.start, bounds.?.start);
+                    try std.testing.expectEqual(found.end, bounds.?.end);
+                    try std.testing.expectEqual(found.start, replayed.?.start);
+                    try std.testing.expectEqual(found.end, replayed.?.end);
+                    try std.testing.expectEqualSlices(usize, found.slots, replayed.?.slots);
+                    var cold = (try search_dfa.Workspace.init(gpa, value.program)).?;
+                    defer cold.deinit();
+                    try std.testing.expectEqual(bounds.?, (try cold.find(input, from)).?);
+                }
+            };
+        }
+        try std.testing.expect(actual.search_dfa_workspace != null);
+    }
+}
+
+test "rune search DFA repeated lazy find counts all matches with linear work" {
+    const pattern = "(?:(?:[xyz]+?)+?)+?";
+    var value = try regex.Regex.init(gpa, pattern, .{});
+    defer value.deinit();
+    var workspace = (try search_dfa.Workspace.init(gpa, value.program)).?;
+    defer workspace.deinit();
+    try std.testing.expect(workspace.mode == .rune and workspace.lazy_first);
+    var previous_steps: usize = 0;
+    for ([_]usize{ 64 * 1024, 128 * 1024, 4 * 1024 * 1024 }) |length| {
+        const input = try gpa.alloc(u8, length);
+        defer gpa.free(input);
+        for (input, 0..) |*byte, index| byte.* = "xyz"[index % 3];
+        for (0..2) |_| {
+            workspace.stats = .{};
+            var offset: usize = 0;
+            var count: usize = 0;
+            while (try workspace.find(input, offset)) |found| {
+                try std.testing.expectEqual(offset, found.start);
+                try std.testing.expectEqual(offset + 1, found.end);
+                count += 1;
+                offset = found.end;
+            }
+            try std.testing.expectEqual(length, count);
+            try std.testing.expectEqual(length, offset);
+            try std.testing.expect(workspace.stats.rune_steps <= 2 * length);
+            try std.testing.expect(workspace.stats.rune_cache_hits >= length);
+            try std.testing.expect(workspace.stats.rune_computations <= 6);
+            try std.testing.expect(workspace.states.items.len <= 4);
+        }
+        if (length == 128 * 1024) try std.testing.expect(workspace.stats.rune_steps <= 2 * previous_steps + 4);
+        previous_steps = workspace.stats.rune_steps;
+    }
 }

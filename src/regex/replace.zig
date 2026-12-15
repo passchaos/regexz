@@ -204,6 +204,9 @@ pub const Workspace = struct {
     trail: std.ArrayList(Trail) = .empty,
     steps: usize = 0,
     pike_eligible: bool = false,
+    /// A successful legal budget fallback selects Pike for later searches
+    /// with this immutable program, avoiding repeated interpreter exhaustion.
+    pike_active: bool = false,
     pike_workspace: ?pike.Workspace = null,
     backtrack_workspace: ?backtrack.Workspace = null,
     search_dfa_workspace: ?search_dfa.Workspace = null,
@@ -358,7 +361,8 @@ pub const Workspace = struct {
         allocator: std.mem.Allocator,
         program: Program,
         limits: model.Limits,
-    ) std.mem.Allocator.Error!Workspace {
+    ) (std.mem.Allocator.Error || error{UnsupportedRegexFeature})!Workspace {
+        if (program.linear_bytes and limits.longest) return error.UnsupportedRegexFeature;
         var effective = limits;
         effective.max_execution_steps = @min(effective.max_execution_steps, program.limit_match);
         effective.max_recursion_depth = @min(effective.max_recursion_depth, program.limit_depth);
@@ -370,6 +374,19 @@ pub const Workspace = struct {
         errdefer allocator.free(slot_storage);
         const slots = slot_storage[0..slot_count];
         const best_slots = slot_storage[slot_count..];
+        if (program.linear_bytes) {
+            return .{
+                .allocator = allocator,
+                .program = program,
+                .limits = effective,
+                .slots = slots,
+                .best_slots = best_slots,
+                .pike_eligible = true,
+                .pike_workspace = try pike.Workspace.init(allocator, program),
+                .search_dfa_ineligible = true,
+                .first_filter = prefilter.FirstFilter.init(program.first),
+            };
+        }
         const literal_set = program.literal_set;
         const literal_set_fast = literal_set != null and program.capture_count == 0 and !limits.longest;
         var pair_filter = try buildPairFilter(allocator, program);
@@ -1042,6 +1059,7 @@ pub const Workspace = struct {
 
     /// Full match for extended programs, delegated to the backtracking VM.
     pub fn fullMatch(self: *Workspace, input: []const u8) Error!bool {
+        if (self.program.linear_bytes) return self.pike_workspace.?.fullMatch(self.program, input);
         if (self.backtrack_workspace == null) {
             self.backtrack_workspace = try backtrack.Workspace.init(self.allocator, self.program, self.limits);
         }
@@ -1051,6 +1069,7 @@ pub const Workspace = struct {
     /// Full-match partiality for extended programs, delegated to the
     /// backtracking VM.
     pub fn partialMatch(self: *Workspace, input: []const u8) Error!model.PartialResult {
+        if (self.program.linear_bytes) return self.pike_workspace.?.partialMatch(self.program, input);
         if (self.backtrack_workspace == null) {
             self.backtrack_workspace = try backtrack.Workspace.init(self.allocator, self.program, self.limits);
         }
@@ -1065,7 +1084,9 @@ pub const Workspace = struct {
         input: []const u8,
         search_start: usize,
     ) Error!?Match {
+        if (self.program.linear_bytes) return self.pikeFind(input, search_start);
         if (self.start_anchored and search_start != 0) return null;
+        if (self.usesPike()) return self.findInternal(input, search_start);
         // `(*NO_START_OPT)` makes verbs observe every start position, so the
         // literal/pair/DFA prefilters must not skip ahead.
         if (self.program.no_start_opt) return self.findInternal(input, search_start);
@@ -1550,7 +1571,7 @@ pub const Workspace = struct {
                     search_start = input.len + 1;
                     break;
                 }
-                const len = runeLenAt(input, match.start);
+                const len = if (self.program.linear_bytes) 1 else runeLenAt(input, match.start);
                 try out.appendSlice(self.allocator, input[match.start..][0..len]);
                 search_start = match.start + len;
             }
@@ -1606,7 +1627,7 @@ pub const Workspace = struct {
                     search_start = input.len + 1;
                     break;
                 }
-                const len = runeLenAt(input, match.start);
+                const len = if (self.program.linear_bytes) 1 else runeLenAt(input, match.start);
                 try writer.appendSlice(input[match.start..][0..len]);
                 search_start = match.start + len;
             }
@@ -1614,6 +1635,11 @@ pub const Workspace = struct {
         if (search_start <= input.len) {
             try writer.appendSlice(input[search_start..]);
         }
+    }
+
+    fn usesPike(self: *const Workspace) bool {
+        return self.pike_active and self.pike_eligible and self.limits.linear_fallback and
+            !self.limits.longest and !self.program.extended;
     }
 
     fn pikeFind(
@@ -1689,12 +1715,13 @@ pub const Workspace = struct {
     /// Leftmost-first search honoring `(*NOTEMPTY)` and
     /// `(*NOTEMPTY_ATSTART)`: rejected empty matches advance by one rune.
     fn findInternal(self: *Workspace, input: []const u8, search_start: usize) Error!?Match {
+        if (self.program.linear_bytes) return self.pikeFind(input, search_start);
         // The deterministic fast paths above never consume the step budget,
         // so the reset lives here instead of on every find call.
-        self.steps = 0;
+        if (!self.usesPike()) self.steps = 0;
         var start = search_start;
         while (true) {
-            const match = (try self.findOnce(input, start)) orelse return null;
+            const match = (if (self.usesPike()) try self.pikeFind(input, start) else try self.findOnce(input, start)) orelse return null;
             if (match.start == match.end and
                 (self.program.notempty or (self.program.notempty_atstart and match.start == search_start)))
             {
@@ -1919,7 +1946,9 @@ pub const Workspace = struct {
                 self.run(input, start);
             const end = result catch |err| {
                 if (err == error.RegexLimitExceeded and self.pike_eligible and self.limits.linear_fallback and !self.limits.longest) {
-                    return self.pikeFind(input, search_start);
+                    const found = try self.pikeFind(input, search_start);
+                    self.pike_active = true;
+                    return found;
                 }
                 return err;
             };

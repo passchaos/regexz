@@ -7,6 +7,7 @@ const m = @import("model.zig");
 const classes = @import("classes.zig");
 const escape = @import("escape.zig");
 const newline = @import("newline.zig");
+const bridge_mod = @import("source_bridge.zig");
 
 pub const Parser = struct {
     allocator: std.mem.Allocator,
@@ -46,6 +47,8 @@ pub const Parser = struct {
     /// and set `missing_names`, so the full name table can be collected.
     tolerant: bool = false,
     missing_names: bool = false,
+    bridge_atoms: []const bridge_mod.AtomSpan = &.{},
+    bridge_cursor: usize = 0,
 
     pub fn peek(self: *Parser) ?u8 {
         return if (self.cursor < self.pattern.len) self.pattern[self.cursor] else null;
@@ -1377,6 +1380,23 @@ pub const Parser = struct {
         return self.node(.{ .atomic = alternate });
     }
     fn atom(self: *Parser, depth: usize) m.Error!*const m.Node {
+        if (self.bridge_cursor < self.bridge_atoms.len) {
+            const span = self.bridge_atoms[self.bridge_cursor];
+            if (span.start < self.cursor) return error.InvalidRegex;
+            if (span.start == self.cursor) {
+                self.cursor = span.end;
+                self.bridge_cursor += 1;
+                return self.node(.{ .native = span.atom });
+            }
+        }
+        const result = try self.ordinaryAtom(depth);
+        // Classes, escapes, flags and extended comments may consume source
+        // without visiting atom(). A sidecar hidden inside them is invalid.
+        if (self.bridge_cursor < self.bridge_atoms.len and
+            self.bridge_atoms[self.bridge_cursor].start < self.cursor) return error.InvalidRegex;
+        return result;
+    }
+    fn ordinaryAtom(self: *Parser, depth: usize) m.Error!*const m.Node {
         const byte = self.peek() orelse return error.InvalidRegex;
         self.cursor += 1;
         return switch (byte) {
@@ -1492,6 +1512,7 @@ pub const Parser = struct {
     }
     fn zeroWidthNode(value: *const m.Node) bool {
         return switch (value.*) {
+            .native => |atom_value| atom_value == .assertion,
             .empty, .flag_change, .assertion, .lookahead_set, .lookaround => true,
             .group => |child| zeroWidthNode(child),
             .capture => |capture| zeroWidthNode(capture.child),
@@ -1612,6 +1633,7 @@ const PassOptions = struct {
     /// complete name table can be collected.
     tolerant: bool = false,
     missing_names: ?*bool = null,
+    bridge: ?bridge_mod.SourceBridge = null,
 };
 
 fn parsePass(
@@ -1631,10 +1653,13 @@ fn parsePass(
     }
     var parser = Parser{
         .allocator = gpa,
-        .pattern = try unquote(gpa, pattern),
+        // Names and other AST slices may borrow the parser's source. Keep an
+        // owned exact copy for the bridge without applying quote rewriting.
+        .pattern = if (options.bridge != null) try gpa.dupe(u8, pattern) else try unquote(gpa, pattern),
         .limits = limits,
         .known_names = options.known_names,
         .tolerant = options.tolerant,
+        .bridge_atoms = if (options.bridge) |bridge| bridge.atoms else &.{},
     };
     defer parser.group_names.deinit(gpa);
     defer parser.group_nodes.deinit(gpa);
@@ -1646,7 +1671,7 @@ fn parsePass(
         return err;
     };
     if (options.missing_names) |flag| flag.* = parser.missing_names;
-    if (parser.cursor != parser.pattern.len) {
+    if (parser.cursor != parser.pattern.len or parser.bridge_cursor != parser.bridge_atoms.len) {
         setDiagnostic(diagnostic, parser.cursor, error.InvalidRegex);
         return error.InvalidRegex;
     }
@@ -1670,6 +1695,7 @@ fn parsePass(
         .group_nodes = nodes,
         .capture_count = parser.captures,
         .extended = parser.extended,
+        .linear_bytes = options.bridge != null,
         .newline = parser.newline,
         .notempty = parser.notempty,
         .notempty_atstart = parser.notempty_atstart,
@@ -1704,4 +1730,13 @@ pub fn parseWithDiagnostic(
         if (!missing) return err;
         return parsePass(gpa, pattern, limits, .{ .known_names = collected.group_names }, diagnostic);
     };
+}
+
+/// Parse normalized source with typed atoms at exact source byte offsets.
+/// The caller owns the allocator lifetime, as with parse(). Quoting is never
+/// rewritten, because it would invalidate the supplied spans.
+pub fn parseBridged(gpa: std.mem.Allocator, bridge: bridge_mod.SourceBridge, limits: m.Limits) bridge_mod.Error!m.ParseResult {
+    try bridge_mod.validate(bridge);
+    const parsed = try parsePass(gpa, bridge.source, limits, .{ .bridge = bridge }, null);
+    return bridge_mod.prepare(gpa, parsed, bridge.config, limits);
 }

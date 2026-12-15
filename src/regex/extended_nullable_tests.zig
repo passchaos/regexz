@@ -429,3 +429,175 @@ test "extended nullable nested atomic scalar repeats complete within strict budg
         try expectCase(loaded, .{ .pattern = "", .input = input, .span = .{ 0, input.len }, .groups = &.{.{ 0, input.len - 1 }} }, options);
     }
 }
+
+fn expectStickyFind(workspace: *regex.ReplaceWorkspace, input: []const u8, from: usize, span: ?[2]usize) !void {
+    const steps = workspace.steps;
+    const choice_capacity = workspace.choices.capacity;
+    const found = try workspace.find(input, from);
+    const actual: ?[2]usize = if (found) |match| .{ match.start, match.end } else null;
+    try std.testing.expectEqual(span, actual);
+    try std.testing.expect(workspace.pike_active);
+    // These are interpreter counters/storage. A warm Pike search must not
+    // reset or re-enter the bounded VM, even after restoring default limits.
+    try std.testing.expectEqual(steps, workspace.steps);
+    try std.testing.expectEqual(choice_capacity, workspace.choices.capacity);
+}
+
+test "extended nullable legal Pike fallback stays active across input offset and EOF changes" {
+    var value = try regex.Regex.init(gpa, "(?:(?:[xyz]+)*)*", .{});
+    defer value.deinit();
+    for ([_]usize{ 0, 1, 2 }) |budget| {
+        var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = budget });
+        defer workspace.deinit();
+        workspace.fast_kind = .none;
+        workspace.search_dfa_ineligible = true;
+        try std.testing.expect(!workspace.pike_active);
+        const first = (try workspace.find("A", 0)).?;
+        try std.testing.expectEqual(@as(usize, 0), first.start);
+        try std.testing.expectEqual(@as(usize, 0), first.end);
+        try std.testing.expect(workspace.pike_active and workspace.steps > budget);
+        workspace.limits.max_execution_steps = (regex.Limits{}).max_execution_steps;
+        const input = "A" ** 64;
+        for (0..input.len + 1) |from| try expectStickyFind(&workspace, input, from, .{ from, from });
+        try expectStickyFind(&workspace, "xyz", 0, .{ 0, 3 });
+        try expectStickyFind(&workspace, "xyz", 3, .{ 3, 3 });
+        try expectStickyFind(&workspace, "xA", 1, .{ 1, 1 });
+        try expectStickyFind(&workspace, "", 0, .{ 0, 0 });
+        try expectStickyFind(&workspace, "", 1, null);
+        try expectStickyFind(&workspace, "ABC", 4, null);
+    }
+}
+
+test "extended nullable sticky Pike preserves same-start captures and unsuccessful searches" {
+    var value = try regex.Regex.init(gpa, "(a|ab)c", .{});
+    defer value.deinit();
+    var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = 0 });
+    defer workspace.deinit();
+    workspace.fast_kind = .none;
+    workspace.search_dfa_ineligible = true;
+    const first = (try workspace.find("abc", 0)).?;
+    try std.testing.expectEqualStrings("ab", first.group("abc", 1).?);
+    try std.testing.expect(workspace.pike_active);
+    workspace.limits.max_execution_steps = (regex.Limits{}).max_execution_steps;
+    try expectStickyFind(&workspace, "zzabc", 2, .{ 2, 5 });
+    try std.testing.expectEqualSlices(usize, &.{ 2, 4 }, workspace.slots[2..4]);
+    try expectStickyFind(&workspace, "abc", 1, null);
+    try expectStickyFind(&workspace, "c", 0, null);
+    try expectStickyFind(&workspace, "abc", 0, .{ 0, 3 });
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, workspace.slots[2..4]);
+    workspace.steps = 0;
+    const replaced = try workspace.replaceAll("abc abc", "[$1]");
+    defer gpa.free(replaced);
+    try std.testing.expectEqualStrings("[ab] [ab]", replaced);
+    try std.testing.expectEqual(@as(usize, 0), workspace.steps);
+}
+
+test "extended nullable sticky Pike retains notempty and notempty-atstart filtering" {
+    for ([_]bool{ false, true }) |at_start| {
+        const pattern = if (at_start) "(*NOTEMPTY_ATSTART)(?:(?:[xyz]+)*)*" else "(*NOTEMPTY)(?:(?:[xyz]+)*)*";
+        var value = try regex.Regex.init(gpa, pattern, .{});
+        defer value.deinit();
+        var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = 0 });
+        defer workspace.deinit();
+        workspace.fast_kind = .none;
+        workspace.search_dfa_ineligible = true;
+        const first = try workspace.find("AB", 0);
+        if (at_start) {
+            try std.testing.expectEqual(@as(usize, 1), first.?.start);
+            try std.testing.expectEqual(@as(usize, 1), first.?.end);
+        } else try std.testing.expect(first == null);
+        try std.testing.expect(workspace.pike_active);
+        workspace.limits.max_execution_steps = (regex.Limits{}).max_execution_steps;
+        try expectStickyFind(&workspace, "AB", 1, if (at_start) .{ 2, 2 } else null);
+        try expectStickyFind(&workspace, "AB", 2, null);
+        try expectStickyFind(&workspace, "xA", 0, .{ 0, 1 });
+        try expectStickyFind(&workspace, "", 0, null);
+    }
+}
+
+test "extended nullable sticky Pike honors disabled fallback longest and extended limits" {
+    var value = try regex.Regex.init(gpa, "(?:(?:[xyz]+)*)*", .{});
+    defer value.deinit();
+    for ([_]bool{ false, true }) |longest| {
+        var strict = try regex.ReplaceWorkspace.init(gpa, value.program, .{
+            .max_execution_steps = 0,
+            .linear_fallback = longest,
+            .longest = longest,
+        });
+        defer strict.deinit();
+        strict.fast_kind = .none;
+        strict.search_dfa_ineligible = true;
+        try std.testing.expectError(error.RegexLimitExceeded, strict.find("A", 0));
+        try std.testing.expect(!strict.pike_active and strict.pike_workspace == null);
+    }
+    var active = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = 0 });
+    defer active.deinit();
+    active.fast_kind = .none;
+    active.search_dfa_ineligible = true;
+    try std.testing.expect((try active.find("A", 0)) != null);
+    active.limits.linear_fallback = false;
+    try std.testing.expectError(error.RegexLimitExceeded, active.find("A", 0));
+    active.limits.linear_fallback = true;
+    active.limits.longest = true;
+    try std.testing.expectError(error.RegexLimitExceeded, active.find("A", 0));
+    active.limits.longest = false;
+    try expectStickyFind(&active, "A", 0, .{ 0, 0 });
+
+    var extended = try regex.Regex.init(gpa, "(?=)(?:a?)*b", .{});
+    defer extended.deinit();
+    var extended_workspace = try regex.ReplaceWorkspace.init(gpa, extended.program, .{ .max_execution_steps = 0 });
+    defer extended_workspace.deinit();
+    try std.testing.expectError(error.RegexLimitExceeded, extended_workspace.find("ab", 0));
+    try std.testing.expect(!extended_workspace.pike_active and extended_workspace.pike_workspace == null);
+}
+
+test "extended nullable sticky Pike preserves deterministic fast paths" {
+    var value = try regex.Regex.init(gpa, "a+", .{});
+    defer value.deinit();
+    var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = 0 });
+    defer workspace.deinit();
+    try std.testing.expect(workspace.fast_kind == .set_run);
+    const found = (try workspace.find("aaa", 0)).?;
+    try std.testing.expectEqual(@as(usize, 3), found.end);
+    try std.testing.expect((try workspace.find("bb", 0)) == null);
+    try std.testing.expect(!workspace.pike_active and workspace.pike_workspace == null);
+    try std.testing.expectEqual(@as(usize, 0), workspace.steps);
+}
+
+test "extended nullable sticky Pike activation follows successful allocation and cleans failures" {
+    var value = try regex.Regex.init(gpa, "(a|ab)c", .{});
+    defer value.deinit();
+    var workspace = try regex.ReplaceWorkspace.init(gpa, value.program, .{ .max_execution_steps = 0 });
+    defer workspace.deinit();
+    workspace.fast_kind = .none;
+    workspace.search_dfa_ineligible = true;
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    workspace.allocator = failing.allocator();
+    defer workspace.allocator = gpa;
+    try std.testing.expectError(error.OutOfMemory, workspace.find("abc", 0));
+    try std.testing.expect(!workspace.pike_active and workspace.pike_workspace == null);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    workspace.allocator = gpa;
+    try std.testing.expect((try workspace.find("abc", 0)) != null);
+    try std.testing.expect(workspace.pike_active);
+
+    const Harness = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var expression = try regex.Regex.init(allocator, "(a|ab)c", .{});
+            defer expression.deinit();
+            var repeated = try regex.ReplaceWorkspace.init(allocator, expression.program, .{ .max_execution_steps = 0 });
+            defer repeated.deinit();
+            repeated.fast_kind = .none;
+            repeated.search_dfa_ineligible = true;
+            const first = (try repeated.find("abc", 0)).?;
+            try std.testing.expectEqualStrings("ab", first.group("abc", 1).?);
+            try std.testing.expect(repeated.pike_active);
+            repeated.limits.max_execution_steps = (regex.Limits{}).max_execution_steps;
+            const steps = repeated.steps;
+            try std.testing.expect((try repeated.find("zzabc", 2)) != null);
+            try std.testing.expect((try repeated.find("c", 0)) == null);
+            try std.testing.expectEqual(steps, repeated.steps);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Harness.run, .{});
+}

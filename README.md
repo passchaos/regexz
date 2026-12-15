@@ -7,6 +7,12 @@ implementation in `netz` so it can be reused independently of gRPC/xDS.
 See `docs/architecture.md` for the module map, pipeline, and engine
 selection rules.
 
+`Regex.initBridged` provides an explicit typed byte frontend for adapters such
+as zgrep. It combines raw byte sets, Unicode atoms and Rust word/line assertions
+in one byte Thompson program, reusing the UTF-8 automaton and ordered Pike
+captures. See [native byte regex](docs/native-byte-regex.md) for source spans,
+ownership, limits and v6 serialization.
+
 The engine picks the execution strategy automatically:
 
 - **Linear mode** for RE2-compatible patterns: Thompson NFA, lazy full-match

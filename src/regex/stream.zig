@@ -238,7 +238,7 @@ pub const Scanner = struct {
     }
 
     fn eligible(program: Program) bool {
-        if (program.extended) return false;
+        if (program.extended or program.linear_bytes) return false;
         for (program.instructions) |instruction| switch (instruction) {
             .accept, .consume, .literal_byte, .literal_rune, .star, .split, .save, .reset_captures, .assertion, .lookahead, .sub_accept, .ret => {},
             else => return false,

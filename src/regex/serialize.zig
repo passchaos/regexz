@@ -10,9 +10,11 @@ const model = @import("model.zig");
 const classes = @import("classes.zig");
 const Program = @import("compile.zig").Program;
 const required_literals = @import("required_literals.zig");
+const byte_compile = @import("byte_compile.zig");
 
 const magic = "RGXZ";
 const version: u16 = 5;
+const native_version: u16 = 6;
 const max_instructions: u32 = 1 << 20;
 const max_ranges: u32 = 1 << 20;
 const max_names: u32 = 1 << 16;
@@ -59,6 +61,7 @@ const Tag = enum(u8) {
     scan_substring,
     backref_fold,
     backref_groups,
+    native_assertion,
 };
 
 const Writer = struct {
@@ -170,6 +173,9 @@ const Reader = struct {
             if (first > 0x10ffff or last > 0x10ffff or first > last) return error.InvalidRegex;
             range.* = .{ .first = @intCast(first), .last = @intCast(last) };
         }
+        for (ranges[0..], 0..) |range, index| {
+            if (index != 0 and ranges[index - 1].last >= range.first) return error.InvalidRegex;
+        }
         return classes.fromRanges(ranges);
     }
     fn firstSet(self: *Reader) !model.FirstSet {
@@ -181,7 +187,7 @@ const Reader = struct {
     }
 };
 
-fn writeInstruction(writer: *Writer, instruction: model.Instruction) !void {
+fn writeInstruction(writer: *Writer, instruction: model.Instruction, format_version: u16) !void {
     switch (instruction) {
         .accept => try writer.byte(@intFromEnum(Tag.accept)),
         .sub_accept => try writer.byte(@intFromEnum(Tag.sub_accept)),
@@ -203,6 +209,7 @@ fn writeInstruction(writer: *Writer, instruction: model.Instruction) !void {
             try writer.byte(@intFromEnum(Tag.consume));
             try writer.set(consume.set);
             try writer.u32v(@intCast(consume.next));
+            if (format_version >= native_version) try writer.boolean(consume.byte_mode);
         },
         .star => |star| {
             try writer.byte(@intFromEnum(Tag.star));
@@ -226,6 +233,12 @@ fn writeInstruction(writer: *Writer, instruction: model.Instruction) !void {
         .assertion => |assertion| {
             try writer.byte(@intFromEnum(Tag.assertion));
             try writer.byte(@intFromEnum(assertion.kind));
+            try writer.u32v(@intCast(assertion.next));
+        },
+        .native_assertion => |assertion| {
+            try writer.byte(@intFromEnum(Tag.native_assertion));
+            try writer.byte(@intFromEnum(assertion.value.kind));
+            try writer.byte(assertion.value.terminator);
             try writer.u32v(@intCast(assertion.next));
         },
         .lookahead => |look| {
@@ -399,15 +412,24 @@ fn writeInstruction(writer: *Writer, instruction: model.Instruction) !void {
 
 fn readInstruction(reader: *Reader, allocator: std.mem.Allocator, format_version: u16) !model.Instruction {
     const tag_value = try reader.byte();
-    if (tag_value > @intFromEnum(Tag.backref_groups)) return error.InvalidRegex;
+    if (tag_value > @intFromEnum(Tag.native_assertion) or
+        (format_version < native_version and tag_value > @intFromEnum(Tag.backref_groups))) return error.InvalidRegex;
     const tag: Tag = @enumFromInt(tag_value);
     return switch (tag) {
         .accept => .accept,
         .sub_accept => .sub_accept,
         .byte => .{ .byte = @intCast(try reader.u32v()) },
         .literal_byte => .{ .literal_byte = .{ .value = try reader.byte(), .next = @intCast(try reader.u32v()) } },
-        .literal_rune => .{ .literal_rune = .{ .value = @intCast(try reader.u32v()), .next = @intCast(try reader.u32v()) } },
-        .consume => .{ .consume = .{ .set = try reader.set(allocator), .next = @intCast(try reader.u32v()) } },
+        .literal_rune => blk: {
+            const rune = try reader.u32v();
+            if (rune > 0x10ffff or (rune >= 0xd800 and rune <= 0xdfff)) return error.InvalidRegex;
+            break :blk .{ .literal_rune = .{ .value = @intCast(rune), .next = @intCast(try reader.u32v()) } };
+        },
+        .consume => .{ .consume = .{
+            .set = try reader.set(allocator),
+            .next = @intCast(try reader.u32v()),
+            .byte_mode = if (format_version >= native_version) try reader.boolean() else false,
+        } },
         .star => .{ .star = .{ .set = try reader.set(allocator), .next = @intCast(try reader.u32v()), .backtrack = try reader.boolean() } },
         .split => blk: {
             var instruction = model.Instruction{ .split = .{
@@ -430,6 +452,14 @@ fn readInstruction(reader: *Reader, allocator: std.mem.Allocator, format_version
             if (kind_value > @intFromEnum(model.Assertion.not_after_cr)) return error.InvalidRegex;
             break :blk .{ .assertion = .{
                 .kind = @enumFromInt(kind_value),
+                .next = @intCast(try reader.u32v()),
+            } };
+        },
+        .native_assertion => blk: {
+            const kind = try reader.byte();
+            if (kind > @intFromEnum(model.native_types.Kind.word_end_half_unicode)) return error.InvalidRegex;
+            break :blk .{ .native_assertion = .{
+                .value = .{ .kind = @enumFromInt(kind), .terminator = try reader.byte() },
                 .next = @intCast(try reader.u32v()),
             } };
         },
@@ -549,10 +579,16 @@ pub fn serialize(program: Program, allocator: std.mem.Allocator) model.Error![]u
     {
         return error.RegexLimitExceeded;
     }
+    // Legacy writers historically encode caller-constructed graphs; the
+    // reader validates their indices and repeat guards. Native graphs must
+    // be executable by Pike before writing. Both modes reject mismatched
+    // typed atoms so a v5 write cannot silently discard byte semantics.
+    if (program.linear_bytes) try validate(program, allocator) else try validateMode(program);
     var writer = Writer{ .allocator = allocator };
     errdefer writer.list.deinit(allocator);
     try writer.list.appendSlice(allocator, magic);
-    try writer.u16v(version);
+    const format_version = if (program.linear_bytes) native_version else version;
+    try writer.u16v(format_version);
     var flags: u16 = 0;
     if (program.dfa_eligible) flags |= 1;
     if (program.extended) flags |= 2;
@@ -564,6 +600,7 @@ pub fn serialize(program: Program, allocator: std.mem.Allocator) model.Error![]u
     if (program.limit_depth != std.math.maxInt(usize)) flags |= 1 << 9;
     if (program.limit_heap_choices != std.math.maxInt(usize)) flags |= 1 << 10;
     if (program.no_start_opt) flags |= 1 << 11;
+    if (program.linear_bytes) flags |= 1 << 12;
     try writer.u16v(flags);
     try writer.u32v(@intCast(program.instructions.len));
     try writer.u32v(@intCast(program.start));
@@ -607,7 +644,7 @@ pub fn serialize(program: Program, allocator: std.mem.Allocator) model.Error![]u
     if (program.limit_match != std.math.maxInt(usize)) try writer.u64v(program.limit_match);
     if (program.limit_depth != std.math.maxInt(usize)) try writer.u64v(program.limit_depth);
     if (program.limit_heap_choices != std.math.maxInt(usize)) try writer.u64v(program.limit_heap_choices);
-    for (program.instructions) |instruction| try writeInstruction(&writer, instruction);
+    for (program.instructions) |instruction| try writeInstruction(&writer, instruction, format_version);
     return writer.list.toOwnedSlice(allocator);
 }
 
@@ -616,8 +653,10 @@ pub fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) model.Error!
     if (bytes.len < magic.len or !std.mem.eql(u8, bytes[0..magic.len], magic)) return error.InvalidRegex;
     reader.pos = magic.len;
     const format_version = try reader.u16v();
-    if (format_version != 4 and format_version != version) return error.InvalidRegex;
+    if (format_version != 4 and format_version != version and format_version != native_version) return error.InvalidRegex;
     const flags = try reader.u16v();
+    const allowed_flags: u16 = if (format_version >= native_version) 0x1fff else 0x0fff;
+    if (flags & ~allowed_flags != 0) return error.InvalidRegex;
     const newline_value = (flags >> 3) & 7;
     if (newline_value > @intFromEnum(model.Newline.nul)) return error.InvalidRegex;
     const count = try reader.u32v();
@@ -678,12 +717,13 @@ pub fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) model.Error!
     const instructions = try allocator.alloc(model.Instruction, count);
     for (instructions) |*instruction| instruction.* = try readInstruction(&reader, allocator, format_version);
     if (reader.pos != bytes.len) return error.InvalidRegex;
-    const program = Program{
+    var program = Program{
         .instructions = instructions,
         .start = @intCast(start),
         .body = @intCast(body),
         .accept = @intCast(accept),
         .capture_count = capture_count,
+        .linear_bytes = flags & (1 << 12) != 0,
         .extra_slots = extra_slots,
         .literal = literal,
         .literal_prefix = literal_prefix,
@@ -705,11 +745,22 @@ pub fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) model.Error!
         .limit_depth = limit_depth,
         .limit_heap_choices = limit_heap_choices,
     };
-    try validate(program);
+    try validate(program, allocator);
+    if (program.linear_bytes) {
+        // Native byte filtering is derived from the accepted graph, so a
+        // modified header cannot suppress a real match through an invalid
+        // first-byte summary. This does not expand any consumer again.
+        program.first = byte_compile.first(allocator, program) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return error.InvalidRegex;
+        };
+        program.skip_start = !program.first.empty and program.first.selective();
+    }
     return program;
 }
 
-fn validate(program: Program) model.Error!void {
+fn validate(program: Program, allocator: std.mem.Allocator) model.Error!void {
+    try validateMode(program);
     const count = program.instructions.len;
     const user_slot_count = 2 * (@as(usize, program.capture_count) + 1);
     const slot_count = user_slot_count + program.extra_slots;
@@ -731,6 +782,7 @@ fn validate(program: Program) model.Error!void {
             }
         },
         .assertion => |assertion| if (assertion.next >= count) return error.InvalidRegex,
+        .native_assertion => |assertion| if (assertion.next >= count) return error.InvalidRegex,
         .lookahead => |look| if (look.next >= count) return error.InvalidRegex,
         .lookaround => |look| if (look.child >= count or look.next >= count) return error.InvalidRegex,
         .backref => |ref| {
@@ -768,6 +820,81 @@ fn validate(program: Program) model.Error!void {
     for (program.dispatches) |dispatch| {
         for (dispatch.branches) |branch| {
             if (branch >= count) return error.InvalidRegex;
+        }
+    }
+    if (program.linear_bytes) try validateNativeGraph(program, allocator);
+}
+
+fn validateMode(program: Program) model.Error!void {
+    if (program.linear_bytes and (program.extended or program.dfa_eligible or program.extra_slots != 0)) return error.InvalidRegex;
+    if (program.linear_bytes and (program.literal != null or program.literal_prefix != null or program.required_literals != null)) return error.InvalidRegex;
+    for (program.instructions) |instruction| {
+        if (!program.linear_bytes) {
+            if (instruction == .native_assertion or (instruction == .consume and instruction.consume.byte_mode)) return error.InvalidRegex;
+            continue;
+        }
+        switch (instruction) {
+            .accept, .sub_accept, .ret, .fail, .byte, .literal_byte, .save, .native_assertion, .dispatch => {},
+            .assertion => |assertion| switch (assertion.kind) {
+                .start_text,
+                .end_text,
+                .start_line,
+                .end_line,
+                .word_boundary,
+                .no_word_boundary,
+                .end_text_or_newline,
+                .not_after_cr,
+                => {},
+                // Pike's legacy Unicode aliases use ASCII word membership;
+                // extended assertions are stubs, and \G needs attempt state.
+                // Those semantics belong to typed native assertions or the VM.
+                else => return error.InvalidRegex,
+            },
+            .consume => |consume| {
+                if (!consume.byte_mode) return error.InvalidRegex;
+                for (consume.set.ranges) |range| if (range.last > 255) return error.InvalidRegex;
+            },
+            .split => |split| if (split.progress != null) return error.InvalidRegex,
+            else => return error.InvalidRegex,
+        }
+    }
+}
+
+fn graphPush(seen: []bool, pending: []usize, count: *usize, pc: usize) void {
+    if (seen[pc]) return;
+    seen[pc] = true;
+    pending[count.*] = pc;
+    count.* += 1;
+}
+
+/// Check every continuation, including edges after consuming instructions.
+/// First-byte analysis intentionally stops at those consumers and cannot
+/// prove that their later closures are executable by native Pike.
+fn validateNativeGraph(program: Program, allocator: std.mem.Allocator) model.Error!void {
+    if (program.instructions[program.accept] != .accept) return error.InvalidRegex;
+    const seen = try allocator.alloc(bool, program.instructions.len);
+    defer allocator.free(seen);
+    @memset(seen, false);
+    const pending = try allocator.alloc(usize, program.instructions.len);
+    defer allocator.free(pending);
+    var count: usize = 0;
+    graphPush(seen, pending, &count, program.start);
+    graphPush(seen, pending, &count, program.body);
+    while (count != 0) {
+        count -= 1;
+        switch (program.instructions[pending[count]]) {
+            .accept, .fail => {},
+            .byte => |next| graphPush(seen, pending, &count, next),
+            inline .literal_byte, .consume, .save, .assertion, .native_assertion => |value| graphPush(seen, pending, &count, value.next),
+            .split => |split| {
+                graphPush(seen, pending, &count, split.left);
+                graphPush(seen, pending, &count, split.right);
+            },
+            .dispatch => |dispatch| for (program.dispatches[dispatch.table].branches) |branch| graphPush(seen, pending, &count, branch),
+            // These compiler placeholders may remain in the instruction
+            // array, but neither can terminate a native execution path.
+            .sub_accept, .ret => return error.InvalidRegex,
+            else => return error.InvalidRegex,
         }
     }
 }

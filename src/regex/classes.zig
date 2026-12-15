@@ -23,6 +23,7 @@ pub fn sortRanges(ranges: []m.Range) void {
 /// most parsed classes arrive sorted, so the full sort only runs for unions
 /// that concatenate them out of order.
 fn sorted(ranges: []const m.Range) bool {
+    if (ranges.len == 0) return true;
     for (ranges[1..], 1..) |range, index| {
         if (range.first < ranges[index - 1].first) return false;
     }
@@ -32,12 +33,40 @@ fn sorted(ranges: []const m.Range) bool {
 /// Whether the sorted ranges are already coalesced and valid. The merge loop
 /// can then be skipped entirely.
 fn coalesced(ranges: []const m.Range) bool {
-    if (ranges.len != 0 and ranges[0].first > ranges[0].last) return false;
+    if (ranges.len == 0) return true;
+    if (ranges[0].first > ranges[0].last) return false;
     for (ranges[1..], 1..) |range, index| {
         if (range.first > range.last) return false;
         if (@as(u32, range.first) <= @as(u32, ranges[index - 1].last) + 1) return false;
     }
     return true;
+}
+
+test "bridge empty class normalization preserves empty sets and complements" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(sorted(&.{}));
+    try std.testing.expect(coalesced(&.{}));
+    const canonical = fromCanonical(&.{}).?;
+    try std.testing.expectEqual(@as(usize, 0), canonical.ranges.len);
+    try std.testing.expect(canonical.ascii_only and !canonical.matches('a'));
+    for ([_]m.Fold{ .none, .unicode, .ascii, .turkish }) |fold| {
+        const empty = try normalize(gpa, &.{}, false, fold, 0);
+        defer gpa.free(empty.ranges);
+        try std.testing.expectEqual(@as(usize, 0), empty.ranges.len);
+        try std.testing.expectEqual([2]u64{ 0, 0 }, empty.ascii);
+        try std.testing.expect(!empty.matches(0) and !empty.matches(0x10ffff));
+    }
+    for ([_]bool{ false, true }) |known_sorted| {
+        const empty = try normalizeOwned(gpa, .empty, false, .none, 0, known_sorted);
+        defer gpa.free(empty.ranges);
+        try std.testing.expectEqual(@as(usize, 0), empty.ranges.len);
+    }
+    const complement_empty = try normalize(gpa, &.{}, true, .none, 1);
+    defer gpa.free(complement_empty.ranges);
+    try std.testing.expect(complement_empty.covers(0, 0x10ffff));
+    try std.testing.expectEqual([2]u64{ std.math.maxInt(u64), std.math.maxInt(u64) }, complement_empty.ascii);
+    try std.testing.expectError(error.RegexLimitExceeded, normalize(gpa, &.{}, true, .none, 0));
+    try std.testing.expectError(error.InvalidRegex, normalize(gpa, &.{.{ .first = 5, .last = 4 }}, false, .none, 1));
 }
 
 /// Add every simple case-fold peer of the runes already in `ranges`.

@@ -1,6 +1,7 @@
 //! Immutable syntax/character sets and bounded Thompson instructions.
 const std = @import("std");
 pub const unicode = @import("unicode.zig");
+pub const native_types = @import("native_types.zig");
 pub const StringProperty = unicode.StringProperty;
 pub const Error = std.mem.Allocator.Error || error{ InvalidRegex, UnsupportedRegexFeature, RegexLimitExceeded };
 /// Why a pattern failed to compile.
@@ -27,6 +28,11 @@ pub const Limits = struct {
     max_pattern_bytes: usize = 4096,
     max_nodes: usize = 8192,
     max_instructions: usize = 8192,
+    /// Optional byte-linear compiled-program cap. Counts final instructions
+    /// and conservatively counts the ranges referenced by each consumer.
+    /// This is independent of the VM execution budget and does not change
+    /// the default max_instructions limit.
+    max_native_program_bytes: ?usize = null,
     max_depth: usize = 64,
     /// Maximum repetitions. Values above 1000 are rejected as invalid
     /// syntax for RE2 compatibility; lowering this limit tightens parsing.
@@ -115,6 +121,8 @@ pub const ParseResult = struct {
     group_nodes: []const *const Node,
     capture_count: u16,
     extended: bool,
+    /// Explicit byte-linear compilation, selected by the typed source bridge.
+    linear_bytes: bool = false,
     newline: Newline = .lf,
     /// `(*NOTEMPTY)`: empty matches are not allowed anywhere.
     notempty: bool = false,
@@ -296,6 +304,10 @@ pub const Condition = union(enum) {
     /// Duplicate-name condition: true if any listed group has matched.
     groups: []const u16,
 };
+pub const NativeAtom = union(enum) {
+    byte_set: [4]u64,
+    assertion: native_types.Assertion,
+};
 pub const Node = union(enum) {
     empty,
     flag_change,
@@ -357,6 +369,8 @@ pub const Node = union(enum) {
     mark: u16,
     /// `(?C...)` callout site index.
     callout: u16,
+    /// Typed source-side atom. It carries no capture or parser state.
+    native: NativeAtom,
 };
 pub const Instruction = union(enum) {
     accept,
@@ -367,7 +381,7 @@ pub const Instruction = union(enum) {
     literal_byte: struct { value: u8, next: usize },
     /// Non-ASCII literal fast path: exactly one rune.
     literal_rune: struct { value: u21, next: usize },
-    consume: struct { set: Set, next: usize },
+    consume: struct { set: Set, next: usize, byte_mode: bool = false },
     /// Greedy single-rune loop: zero or more matches of `set` followed by
     /// `next`. Backtracking re-enters the loop one rune earlier instead of
     /// keeping one choice per iteration, so runs cost O(1) memory.
@@ -467,4 +481,7 @@ pub const Instruction = union(enum) {
     /// Capture boundary. Slot 0/1 are the whole match; group `i` uses
     /// slots `2*i` and `2*i+1`.
     save: struct { slot: u16, next: usize },
+    /// Parameterized assertion for explicit byte-linear programs. Append new
+    /// opcodes so the legacy instruction ordinals remain stable.
+    native_assertion: struct { value: native_types.Assertion, next: usize },
 };

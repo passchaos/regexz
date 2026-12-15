@@ -2,6 +2,20 @@ const std = @import("std");
 const regex = @import("../root.zig");
 const gpa = std.testing.allocator;
 
+test "native byte programs reject rune streaming and incompatible DFA initialization without allocating" {
+    for ([_][]const u8{ "a+", "é+", "(a|é)*" }) |pattern| {
+        var value = try regex.Regex.initBridged(gpa, .{ .source = pattern }, .{});
+        defer value.deinit();
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        const allocator = failing.allocator();
+        try std.testing.expectError(error.UnsupportedRegexFeature, regex.StreamScanner.init(allocator, value.program, .{}));
+        try std.testing.expect((try @import("set_dfa.zig").Workspace.init(allocator, &.{value.program})) == null);
+        try std.testing.expect((try @import("search_dfa.zig").Workspace.init(allocator, value.program)) == null);
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+    }
+}
+
 const Collector = struct {
     allocator: std.mem.Allocator,
     spans: std.ArrayList([2]usize) = .empty,

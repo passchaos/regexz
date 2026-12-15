@@ -40,6 +40,12 @@ pub const Program = @import("regex/compile.zig").Program;
 /// Compile an already parsed model into a bounded program. Adapters use this
 /// to lower an external AST without re-parsing pattern text.
 pub const compileParsed = @import("regex/compile.zig").compile;
+pub const source_bridge = @import("regex/source_bridge.zig");
+pub const SourceBridge = source_bridge.SourceBridge;
+pub const AtomSpan = source_bridge.AtomSpan;
+pub const BridgeError = source_bridge.Error;
+pub const native_types = @import("regex/native_types.zig");
+pub const parseBridged = parse_mod.parseBridged;
 pub const comptime_regex = @import("regex/comptime_regex.zig");
 const unset = std.math.maxInt(usize);
 
@@ -207,7 +213,7 @@ pub const Matches = struct {
         } else if (found.start == self.input.len) {
             self.done = true;
         } else {
-            self.offset = found.start + runeLenAt(self.input, found.start);
+            self.offset = found.start + if (workspace.program.linear_bytes) @as(usize, 1) else runeLenAt(self.input, found.start);
         }
         return found;
     }
@@ -479,6 +485,17 @@ pub const Regex = struct {
         return compileWithBlock(gpa, pattern, limits, compile_block_size);
     }
 
+    /// Compile typed source atoms into a byte-linear program. Source and
+    /// sidecar slices are borrowed only during this call; the returned regex
+    /// owns all parsed and expanded instructions in its arena.
+    pub fn initBridged(gpa: std.mem.Allocator, bridge: SourceBridge, limits: Limits) BridgeError!Regex {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const parsed = try parse_mod.parseBridged(arena.allocator(), bridge, limits);
+        const program = try compile_mod.compile(arena.allocator(), parsed, limits);
+        return .{ .arena = arena, .allocator = gpa, .program = program, .program_id = nextProgramId(), .limits = limits };
+    }
+
     fn compileWithBlock(gpa: std.mem.Allocator, pattern: []const u8, limits: Limits, size: usize) Error!Regex {
         if (takeCompileBlock(gpa, size)) |block| return compileInBlock(gpa, block, pattern, limits);
         const block = gpa.alloc(u8, size) catch return initArena(gpa, pattern, limits);
@@ -555,7 +572,7 @@ pub const Regex = struct {
         _ = gpa;
         self.lock();
         defer self.unlock();
-        if (self.program.extended) {
+        if (self.program.extended or self.program.linear_bytes) {
             const workspace = try self.ensureReplaceWorkspace();
             return workspace.fullMatch(input);
         }
@@ -571,7 +588,7 @@ pub const Regex = struct {
     /// of some match, or cannot be extended to a match. Extended programs
     /// return `error.UnsupportedRegexFeature`.
     pub fn partialMatch(self: *Regex, gpa: std.mem.Allocator, input: []const u8) Error!PartialResult {
-        if (self.program.extended) {
+        if (self.program.extended or self.program.linear_bytes) {
             _ = gpa;
             self.lock();
             defer self.unlock();
@@ -741,6 +758,10 @@ pub const Regex = struct {
     }
 };
 test {
+    _ = @import("regex/bridge_tests.zig");
+    _ = @import("regex/native_assertion_tests.zig");
+    _ = @import("regex/native_pike_tests.zig");
+    _ = @import("regex/byte_compile_tests.zig");
     _ = @import("regex/tests.zig");
     _ = @import("regex/utf8_set.zig");
     _ = @import("regex/utf8_allocation_tests.zig");
